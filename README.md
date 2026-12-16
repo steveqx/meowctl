@@ -7,13 +7,15 @@
 Run as root on the router:
 
 ```sh
-wget -O- https://github.com/steveqx/meowctl/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/steveqx/meowctl/releases/latest/download/install.sh | sh
 ```
 
-The installer verifies its release bundle and installs `/data/meow/meowctl` with a direct-routing example for `config.yaml`. Edit the config, then install the core and check and start a supported mode.
+If the router has neither `curl` nor an HTTPS-capable `wget`, use the [local-file installation steps](docs/router.md#install-from-local-files).
+
+The installer verifies its release bundle and installs `/data/meowctl/meowctl` with its templates. Edit `/data/meowctl/config.yaml`, then install the core and check and start a supported mode. For an existing installation under `/data/meow`, see the [migration steps](docs/router.md#migrate-an-existing-installation).
 
 ```sh
-cd /data/meow
+cd /data/meowctl
 ./meowctl install
 ./meowctl check tproxy
 ./meowctl start tproxy
@@ -23,11 +25,11 @@ Use `tun` or `redir` if the router lacks TPROXY support. See [the router guide](
 
 ## Manage
 
-Run these commands from `/data/meow`.
+Run these commands from `/data/meowctl`.
 
 | Command | Action |
 | --- | --- |
-| `./meowctl self-update [tag]` | Update the launcher and its embedded mode templates from the `steveqx/meowctl` releases. |
+| `./meowctl self-update [tag]` | Update the launcher and its `templates/` directory from the `steveqx/meowctl` releases. |
 | `./meowctl install [tag]` | Install the custom core for this router from the `steveqx/meowctl` core releases, or reuse the installed core. |
 | `./meowctl update [tag]` | Update the custom core from the `steveqx/meowctl` core releases. |
 | `./meowctl restart` | Apply staged changes to the running gateway. |

@@ -31,6 +31,7 @@ main() {
 	[ "$digest" = "$expected_sha" ] || die 'SHA-256 mismatch for the release bundle'
 	tar -xOzf "$bundle" meowctl > "$bootstrap_work/meowctl" || die 'cannot extract meowctl from the bundle'
 	[ -s "$bootstrap_work/meowctl" ] || die 'the bundle contains an empty meowctl script'
+	# The bundled launcher owns the final layout, defaulting to /data/meowctl.
 	sh "$bootstrap_work/meowctl" --bootstrap "$bundle" "$version"
 }
 

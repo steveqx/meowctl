@@ -128,12 +128,13 @@ jobs:
 
           smoke=$(mktemp -d)
           trap 'rm -rf "$smoke"' EXIT
+          mkdir "$smoke/core"
           sed '/^    - system$/c\    - https://1.1.1.1/dns-query\n    - tls://1.1.1.1' \
-            launcher-smoke-test/config.example.yaml > "$smoke/config.yaml"
+            launcher-smoke-test/templates/config.example.yaml > "$smoke/config.yaml"
           for mode in redir tproxy tun; do
-            MEOW_DIR="$smoke" MEOW_RUN_DIR="$smoke/run" MEOW_BIN="$smoke/render-only" \
+            MEOWCTL_DIR="$smoke" MEOW_DIR="$smoke/core" MEOW_RUN_DIR="$smoke/run" MEOW_BIN="$smoke/render-only" \
               sh launcher-smoke-test/meowctl --check-update "$mode" "$smoke/$mode.yaml"
-            "$emulator" "$binary" -t -d "$smoke" -f "$smoke/$mode.yaml"
+            "$emulator" "$binary" -t -d "$smoke/core" -f "$smoke/$mode.yaml"
           done
 
       - name: Verify and package the binary
@@ -191,7 +192,7 @@ jobs:
         run: |
           set -euo pipefail
           tag="core-$UPSTREAM_TAG"
-          title="meow-rs ${UPSTREAM_TAG%.*}"
+          title="meow-rs $UPSTREAM_TAG"
           files=()
           for target in aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf; do
             archive="meow-$UPSTREAM_TAG-$target.tar.gz"

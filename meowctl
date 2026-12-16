@@ -5,17 +5,19 @@ export LC_ALL=C
 
 MEOWCTL_VERSION=development
 DATA=${MEOW_DIR:-/data/meow}
+CTL=${MEOWCTL_DIR:-/data/meowctl}
 RUN=${MEOW_RUN_DIR:-/tmp/meow}
 BIN=${MEOW_BIN:-$RUN/meow}
-RELEASES=$DATA/releases
+RELEASES=$CTL/releases
 ARCHIVE=$RELEASES/meow-current.tar.gz
 RELEASE_RECORD=$RELEASES/current.release
-LAUNCHER=$DATA/meowctl
+LAUNCHER=$CTL/meowctl
 REPO=steveqx/meowctl
 APP_RELEASES=https://github.com/$REPO/releases
 case $0 in */*) APP=${0%/*} ;; *) APP=. ;; esac
-MODE_FILE=$DATA/gateway.mode
-RECOVERY_CONFIG=$DATA/recovery.yaml
+CONFIG=$CTL/config.yaml
+MODE_FILE=$CTL/gateway.mode
+RECOVERY_CONFIG=$CTL/recovery.yaml
 LAN=${MEOW_LAN_IF:-br-lan}
 WAIT=${MEOW_WAIT:-60}
 RELEASE_PROXY=${MEOW_RELEASE_PROXY:-}
@@ -27,7 +29,7 @@ MAIN_PREF=10909
 PROXY_PREF=10911
 NAT=MEOW_GW_NAT
 MANGLE=MEOW_GW_ROUTE
-ACTIVE=$RUN/active.yaml
+ACTIVE=$DATA/config.yaml
 RENDERED=$RUN/rendered
 PROCESS_STATE=$RUN/process.state
 SESSION_HEADER=$RUN/session.header
@@ -42,9 +44,10 @@ die() { say "$*" >&2; exit 1; }
 ipt() { iptables -w "$@"; }
 
 settings() {
-	for file in "$DATA" "$RUN" "$BIN"; do
-		case $file in /*) ;; *) die "use absolute paths for data, runtime, and binary" ;; esac
+	for file in "$DATA" "$CTL" "$RUN" "$BIN"; do
+		case $file in /*) ;; *) die 'use absolute paths for meow, meowctl, runtime, and binary' ;; esac
 	done
+	[ "$DATA" != "$CTL" ] && [ ! "$DATA" -ef "$CTL" ] || die 'meow and meowctl require separate directories'
 	case $LAN in ''|lo|*[!a-zA-Z0-9_-]*) die "invalid LAN interface: $LAN" ;; esac
 	case $WAIT in ''|*[!0-9]*) die 'MEOW_WAIT must be an integer from 1 to 600' ;; esac
 	[ "$WAIT" -ge 1 ] && [ "$WAIT" -le 600 ] || die 'MEOW_WAIT must be from 1 to 600'
@@ -207,7 +210,7 @@ install_binary() {
 	if alive; then
 		"$download_staging/meow" -t -d "$DATA" -f "$ACTIVE" || die 'new binary could not validate the active YAML'
 	fi
-	cp "$download_staging/$asset" "$install_staging/release.tar.gz" || die "cannot stage the archive in $DATA"
+	cp "$download_staging/$asset" "$install_staging/release.tar.gz" || die "cannot stage the archive in $RELEASES"
 	printf 'version=%s\nsha256=%s\nsource=%s\n' "$tag" "$checksum" "$REPO" > "$install_staging/current.release" ||
 		die 'cannot stage the release record'
 	[ "$interrupted" = 0 ] || die 'core installation interrupted'
@@ -220,8 +223,7 @@ install_binary() {
 }
 
 mode_template() {
-	# @embedded-mode-templates@
-	cat "$APP/modes/$1.yaml.in"
+	cat "$APP/templates/$1.yaml.in"
 }
 
 render_mode() {
@@ -314,7 +316,7 @@ render_mode() {
 				} else print base[i]
 			}
 		}
-	' - "$DATA/config.yaml" > "$output"
+	' - "$CONFIG" > "$output"
 }
 
 default_mode() {
@@ -406,10 +408,11 @@ lock() {
 
 stage_app() {
 	local bundle=$1 tag=$2 file
-	mkdir -p "$DATA" || die "cannot create $DATA"
-	app_staging=$(mktemp -d "$DATA/.meowctl-stage.XXXXXX") || die 'cannot stage meowctl in the data directory'
+	mkdir -p "$CTL" || die "cannot create $CTL"
+	app_staging=$(mktemp -d "$CTL/.stage.XXXXXX") || die 'cannot stage meowctl'
+	mkdir "$app_staging/templates" || die 'cannot stage templates'
 	# Create files locally so a root install uses the router's ownership and permissions.
-	for file in meowctl config.example.yaml; do
+	for file in meowctl templates/config.example.yaml templates/redir.yaml.in templates/tproxy.yaml.in templates/tun.yaml.in; do
 		tar -xOzf "$bundle" "$file" > "$app_staging/$file" && [ -s "$app_staging/$file" ] ||
 			die "missing or empty bundle file: $file"
 	done
@@ -419,8 +422,27 @@ stage_app() {
 }
 
 activate_app() {
+	local saved
 	[ "$interrupted" = 0 ] || die 'meowctl installation interrupted'
-	mv -f "$app_staging/meowctl" "$LAUNCHER" || die 'cannot replace the meowctl launcher'
+	if [ -e "$CTL/templates" ] || [ -L "$CTL/templates" ]; then
+		mv "$CTL/templates" "$app_staging/previous-templates" || die 'cannot stage the existing templates for rollback'
+	fi
+	if mv "$app_staging/templates" "$CTL/templates"; then
+		if mv -f "$app_staging/meowctl" "$LAUNCHER"; then return 0; fi
+		mv "$CTL/templates" "$app_staging/templates" || {
+			saved=$app_staging
+			app_staging=
+			die "cannot roll back templates: $saved"
+		}
+	fi
+	if [ -e "$app_staging/previous-templates" ] || [ -L "$app_staging/previous-templates" ]; then
+		mv "$app_staging/previous-templates" "$CTL/templates" || {
+			saved=$app_staging
+			app_staging=
+			die "cannot restore previous templates: $saved"
+		}
+	fi
+	die 'cannot activate the staged launcher and templates'
 }
 
 bootstrap_app() {
@@ -430,14 +452,19 @@ bootstrap_app() {
 	if [ -e "$LAUNCHER" ] || [ -L "$LAUNCHER" ]; then
 		die "$LAUNCHER already exists; use self-update for an installed release"
 	fi
-	stage_app "$bundle" "$tag"
-	if [ ! -e "$DATA/config.yaml" ] && [ ! -L "$DATA/config.yaml" ]; then
-		copy_config "$app_staging/config.example.yaml" "$DATA/config.yaml" || die 'cannot seed config.yaml'
+	if [ -e "$DATA/meowctl" ] || [ -L "$DATA/meowctl" ]; then
+		die "legacy launcher found at $DATA/meowctl; follow the migration steps in the router guide"
 	fi
-	[ -f "$DATA/config.yaml" ] || die 'config.yaml must be a regular file'
+	check_active_path
+	stage_app "$bundle" "$tag"
+	mkdir -p "$DATA" || die "cannot create $DATA"
+	if [ ! -e "$CONFIG" ] && [ ! -L "$CONFIG" ]; then
+		copy_config "$app_staging/templates/config.example.yaml" "$CONFIG" || die 'cannot seed config.yaml'
+	fi
+	[ -f "$CONFIG" ] || die "$CONFIG must be a regular file"
 	activate_app
 	say "installed meowctl $tag at $LAUNCHER"
-	say "run $LAUNCHER install for the meow-rs core, then edit $DATA/config.yaml and check a mode"
+	say "run $LAUNCHER install for the meow-rs core, then edit $CONFIG and check a mode"
 }
 
 self_update() {
@@ -479,11 +506,12 @@ uninstall_app() {
 	stop_session || die 'cleanup incomplete; retry uninstall after resolving the error'
 	[ "$interrupted" = 0 ] || die 'uninstall interrupted'
 	if [ "$purge" = --purge ]; then
-		rm -rf "$DATA/config.yaml" "$MODE_FILE" "$RECOVERY_CONFIG" \
+		rm -rf "$CONFIG" "$MODE_FILE" "$RECOVERY_CONFIG" \
 			"$DATA/providers" "$DATA/ruleset" || die 'could not purge meow data'
 	fi
-	rm -rf "$RELEASES" "$RUN/meow" "$RUN/meow.log" "$ACTIVE" "$RENDERED" ||
+	rm -rf "$RELEASES" "$CTL/templates" "$RUN/meow" "$RUN/meow.log" "$RENDERED" ||
 		die 'could not remove meow cache and runtime files'
+	if read_config_header "$ACTIVE"; then rm -f "$ACTIVE" || die 'could not remove generated config'; fi
 	rm -f "$LAUNCHER" || die 'could not remove meowctl'
 	say 'uninstalled meowctl'
 }
@@ -769,12 +797,22 @@ require_stopped() {
 	! session_state_exists || die 'existing session; run stop first'
 }
 
+check_active_path() {
+	[ ! -L "$ACTIVE" ] || die "generated config must not be a symlink: $ACTIVE"
+	if [ -e "$ACTIVE" ]; then
+		[ -f "$ACTIVE" ] && read_config_header "$ACTIVE" ||
+			die "existing config at $ACTIVE is not managed by meowctl; move it before using this layout"
+	fi
+}
+
 start_session() {
 	local yaml=$1 child birth n=0
 	require_stopped
-	copy_config "$yaml" "$ACTIVE" || die 'cannot stage runtime YAML'
-	read_config_header "$ACTIVE" || die 'staged config is invalid'
+	check_active_path
+	read_config_header "$yaml" || die 'staged config is invalid'
 	check_start_conditions
+	mkdir -p "$DATA" || die "cannot create $DATA"
+	cmp -s "$yaml" "$ACTIVE" || copy_config "$yaml" "$ACTIVE" || die "cannot write $ACTIVE"
 	head -n 1 "$ACTIVE" > "$SESSION_HEADER" && printf '%s\n' "$LAN" > "$LAN_FILE" &&
 		: > "$JOURNAL" && : > "$RUN/meow.log" || die 'cannot prepare runtime files'
 	(trap '' HUP; exec "$BIN" -d "$DATA" -f "$ACTIVE") >> "$RUN/meow.log" 2>&1 </dev/null &
@@ -807,6 +845,7 @@ prepare_mode_config() {
 
 restart_session() {
 	local selected=$1 old_lan='' new_lan=$LAN
+	check_active_path
 	if alive; then
 		read -r old_lan < "$LAN_FILE" || die 'cannot read the running LAN interface'
 		if [ -z "${MEOW_LAN_IF:-}" ]; then new_lan=$old_lan; fi
@@ -833,6 +872,8 @@ restart_session() {
 		if (
 			trap - EXIT
 			trap 'interrupted=1' HUP INT TERM
+			cmp -s "$config_staging/running.yaml" "$ACTIVE" ||
+				copy_config "$config_staging/running.yaml" "$ACTIVE" || die "cannot restore $ACTIVE"
 			validate_config "$config_staging/running.yaml"
 			start_session "$config_staging/running.yaml"
 		); then

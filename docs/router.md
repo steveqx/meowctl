@@ -12,10 +12,10 @@ Use `tproxy` when the router supports IPv4 TPROXY. Use `tun` when `/dev/net/tun`
 
 ## Install and run
 
-Use the [bootstrap command](../README.md#install) as root on the router. It installs `/data/meow/meowctl` and seeds `config.yaml` with a direct-routing example. Edit the config before starting. Then run:
+Use the [bootstrap command](../README.md#install) as root on the router. It installs `/data/meowctl/meowctl` and seeds `/data/meowctl/config.yaml` with a direct-routing example. Edit that source config before starting. Then run:
 
 ```sh
-cd /data/meow
+cd /data/meowctl
 ./meowctl install
 ./meowctl check tproxy
 ./meowctl start tproxy
@@ -23,10 +23,10 @@ cd /data/meow
 ```
 
 - `check <mode>` renders and validates the current config, then prints the generated path under `/tmp/meow/rendered/`. The TPROXY check exercises TCP and UDP rules in a temporary, unhooked chain. The TUN check verifies that `/dev/net/tun` exists.
-- `start [mode]` renders the current config. With no argument, it uses the last successful routing mode saved in `/data/meow/gateway.mode`, or `tproxy` on a fresh install.
+- `start [mode]` renders the current config to `/data/meow/config.yaml`. With no argument, it uses the last successful routing mode saved in `/data/meowctl/gateway.mode`, or `tproxy` on a fresh install.
 - `restart` validates edits before stopping meow, keeps the current routing mode, and attempts to restore the previous running config if startup fails. To change modes, run `stop` followed by `start <mode>`.
 - `logs` prints the current log. Use `logs -f` to follow it. A new start replaces the log.
-- `recover --check` validates `/data/meow/recovery.yaml`. If meow is down, `recover` removes any remaining session rules and starts from that snapshot. The snapshot survives reboot and is refreshed after a successful start when its contents change.
+- `recover --check` validates `/data/meowctl/recovery.yaml`. If meow is down, `recover` removes any remaining session rules and starts from that snapshot. The snapshot survives reboot and is refreshed after a successful start when its contents change.
 
 ### Install from local files
 
@@ -36,21 +36,25 @@ If the router cannot reach the meowctl release, download `install.sh` and `meowc
 sh install.sh meowctl.tar.gz
 ```
 
+### Migrate an existing installation
+
+Stop meow with the old `/data/meow/meowctl` before changing the layout. Create `/data/meowctl` and move the old editable `/data/meow/config.yaml` there as `config.yaml`. Move `gateway.mode`, `recovery.yaml`, and `releases/` there too if present. Leave `providers/` and `ruleset/` in `/data/meow`. Save the old launcher at a backup path and use the new release’s bootstrap installer. Update any boot scripts to call `/data/meowctl/meowctl`.
+
 ### Launcher updates and uninstall
 
 `./meowctl self-update [tag]` downloads a stable meowctl release, verifies its checksum, and renders the existing config with the staged launcher. If the core executable is available, it also runs a config test before replacing the launcher. `./meowctl version` prints the installed launcher tag. Run `./meowctl restart` to apply the new launcher and templates to a running gateway.
 
-`./meowctl uninstall` stops the gateway, cleans up its rules, and removes the launcher, core cache, and session runtime files. `./meowctl uninstall --purge` also removes `config.yaml`, the saved mode and recovery snapshot, and the standard `providers/` and `ruleset/` paths under `/data/meow`.
+`./meowctl uninstall` stops the gateway, cleans up its rules, and removes the launcher, templates, core cache, generated config, and session runtime files. `./meowctl uninstall --purge` also removes the editable config, saved mode, recovery snapshot, and the standard provider caches.
 
 ### Binary updates
 
-`install [tag]` reuses the saved core archive if one exists. For a fresh install, it selects the latest custom core or the given tag. Use `update [tag]` to change the installed core or fetch a same-version rebuild. `v0.31.3` and `core-v0.31.3` both select the `core-v0.31.3` release in `steveqx/meowctl`. The repository publishes static musl binaries for `aarch64` and `armv7l`. The launcher verifies the published SHA-256 before storing the archive in `/data/meow/releases/` alongside `current.release`. After reboot it can unpack the archive into `/tmp/meow` without downloading again.
+`install [tag]` reuses the saved core archive if one exists. For a fresh install, it selects the latest custom core or the given tag. Use `update [tag]` to change the installed core or fetch a same-version rebuild. `v0.31.3` and `core-v0.31.3` both select the `core-v0.31.3` release in `steveqx/meowctl`. The repository publishes static musl binaries for `aarch64` and `armv7l`. The launcher verifies the published SHA-256 before storing the archive in `/data/meowctl/releases/` alongside `current.release`. After reboot it can unpack the archive into `/tmp/meow` without downloading again.
 
-An update needs space for both archives during replacement. If meow is running, the new binary validates the active config and takes effect on the next `restart`. Downloads require `curl` or `wget`, `tar`, and `sha256sum` or `openssl`. Set `MEOW_RELEASE_PROXY` to a trusted HTTPS mirror prefix ending in `/` if needed. `MEOW_BIN` selects a custom executable. `MEOW_DIR` and `MEOW_RUN_DIR` override the data and runtime directories. Use the same directories across invocations.
+An update needs space for both archives during replacement. If meow is running, the new binary validates the active config and takes effect on the next `restart`. Downloads require `curl` or an HTTPS-capable `wget`, `tar`, and `sha256sum` or `openssl`. Set `MEOW_RELEASE_PROXY` to a trusted HTTPS mirror prefix ending in `/` if needed. `MEOW_BIN` selects a custom executable. `MEOWCTL_DIR`, `MEOW_DIR`, and `MEOW_RUN_DIR` override the launcher, core working, and runtime directories. Use the same directories across invocations.
 
 ## Config and LAN capture
 
-Edit `config.yaml` and keep its three template markers. `# @gateway-dns@` supplies `enable: true` and the DNS listener. All three modes use `DNS_PORT=18153` from the launcher for both the listener and the firewall redirect. The `meowctl-template-v1` headers in `modes/` carry the mode’s proxy port and, for TUN, the device and IPv4 address. The rendered `meowctl-v1` header records the effective DNS port and outbound mark as well.
+Edit `/data/meowctl/config.yaml` and keep its three template markers. `# @gateway-dns@` supplies `enable: true` and the DNS listener. All three modes use `DNS_PORT=18153` from the launcher for both the listener and the firewall redirect. The `meowctl-template-v1` headers in `templates/` carry the mode’s proxy port and, for TUN, the device and IPv4 address. The rendered `meowctl-v1` header records the effective DNS port and outbound mark as well.
 
 To give fake IPs only to IPv4 queries for domains in `rule-set:proxy`, use `fake-ip-filter: ['+.*']` in blacklist mode and a `fake-ip` response rule for `rule-set:proxy` followed by a `forward` rule for the other domains. The explicit `fake-ip` response rule overrides the filter for proxy-listed domains. The sniffer can classify connections that arrive with a real IP when it can read the hostname.
 
@@ -58,7 +62,7 @@ The custom core supports `tls://` for DoT and `https://` for DoH over HTTP/1.1 i
 
 The default bridge is `br-lan`. Set `MEOW_LAN_IF` to use another bridge. REDIRECT listens on TCP `18292`, and TPROXY uses TCP and UDP `18293`. Leave policy table `113`, priorities `10909` and `10911`, and ingress mark `7909` available. The default outbound mark is `18290`. Generic capture skips router-originated traffic and private or multicast destinations. LAN queries to port 53 are redirected, including queries addressed to the router. IPv6 and encrypted DNS are outside the plain DNS redirect.
 
-The binary, active YAML, logs, and session state live under `/tmp/meow/`.
+The binary, previews, logs, and session state share `/tmp/meow/`. Meow runs with `/data/meow` as its working directory and reads its generated `config.yaml` there. Keep persistent edits in `/data/meowctl/config.yaml`. Launcher starts regenerate the active file, writing to flash only when its content changes.
 
 ## Dashboard
 
