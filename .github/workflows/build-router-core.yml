@@ -159,6 +159,7 @@ jobs:
         run: |
           set -euo pipefail
           tag="core-$UPSTREAM_TAG"
+          title="meow-rs ${UPSTREAM_TAG%.*}"
           files=()
           for target in aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf; do
             archive="meow-$UPSTREAM_TAG-$target.tar.gz"
@@ -173,11 +174,11 @@ jobs:
           elif grep -Fxq true <<< "$state"; then
             gh release upload "$tag" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
             gh release edit "$tag" --draft=false --prerelease=false --latest=false \
-              --title "meow-rs $UPSTREAM_TAG" --repo "$GITHUB_REPOSITORY"
+              --title "$title" --repo "$GITHUB_REPOSITORY"
           else
             notes=$(printf 'Source: https://github.com/meow-rs/meow-rs/tree/%s\n\nTargets: `aarch64-unknown-linux-musl`, `armv7-unknown-linux-musleabihf`\n\nFeatures: `%s`\n' \
               "$UPSTREAM_TAG" "$FEATURES")
             gh release create "$tag" "${files[@]}" --repo "$GITHUB_REPOSITORY" \
-              --target "$GITHUB_SHA" --title "meow-rs $UPSTREAM_TAG" --notes "$notes" \
+              --target "$GITHUB_SHA" --title "$title" --notes "$notes" \
               --latest=false
           fi
