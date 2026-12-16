@@ -1,0 +1,955 @@
+#!/bin/sh
+set -u
+umask 077
+export LC_ALL=C
+
+MEOWCTL_VERSION=development
+DATA=${MEOW_DIR:-/data/meow}
+RUN=${MEOW_RUN_DIR:-/tmp/meow}
+BIN=${MEOW_BIN:-$RUN/meow}
+RELEASES=$DATA/releases
+ARCHIVE=$RELEASES/meow-current.tar.gz
+RELEASE_RECORD=$RELEASES/current.release
+LAUNCHER=$DATA/meowctl
+REPO=steveqx/meowctl
+APP_RELEASES=https://github.com/$REPO/releases
+case $0 in */*) APP=${0%/*} ;; *) APP=. ;; esac
+MODE_FILE=$DATA/gateway.mode
+RECOVERY_CONFIG=$DATA/recovery.yaml
+LAN=${MEOW_LAN_IF:-br-lan}
+WAIT=${MEOW_WAIT:-60}
+RELEASE_PROXY=${MEOW_RELEASE_PROXY:-}
+MARK=7909
+DEFAULT_OUTBOUND_MARK=18290
+DNS_PORT=18153
+TABLE=113
+MAIN_PREF=10909
+PROXY_PREF=10911
+NAT=MEOW_GW_NAT
+MANGLE=MEOW_GW_ROUTE
+ACTIVE=$RUN/active.yaml
+RENDERED=$RUN/rendered
+PROCESS_STATE=$RUN/process.state
+SESSION_HEADER=$RUN/session.header
+LAN_FILE=$RUN/lan.interface
+JOURNAL=$RUN/network.journal
+TEMPLATE_TAG=meowctl-template-v1
+HEADER_TAG=meowctl-v1
+EXCLUDE='0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4'
+
+say() { printf 'meowctl: %s\n' "$*"; }
+die() { say "$*" >&2; exit 1; }
+ipt() { iptables -w "$@"; }
+
+settings() {
+	for file in "$DATA" "$RUN" "$BIN"; do
+		case $file in /*) ;; *) die "use absolute paths for data, runtime, and binary" ;; esac
+	done
+	case $LAN in ''|lo|*[!a-zA-Z0-9_-]*) die "invalid LAN interface: $LAN" ;; esac
+	case $WAIT in ''|*[!0-9]*) die 'MEOW_WAIT must be an integer from 1 to 600' ;; esac
+	[ "$WAIT" -ge 1 ] && [ "$WAIT" -le 600 ] || die 'MEOW_WAIT must be from 1 to 600'
+}
+
+download() {
+	local url=$RELEASE_PROXY$1 destination=$2
+	if command -v curl >/dev/null 2>&1; then
+		curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 20 --max-time 600 \
+			-o "$destination" "$url"
+	else
+		wget -q -O "$destination" "$url"
+	fi
+}
+
+need_downloader() {
+	case $RELEASE_PROXY in ''|https://*/) ;; *) die 'MEOW_RELEASE_PROXY must be an HTTPS URL prefix ending in /' ;; esac
+	command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || die 'downloads need curl or wget'
+}
+
+valid_tag() {
+	case $1 in ''|*[!v0-9.]*) return 1 ;; esac
+	printf '%s\n' "$1" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'
+}
+
+archive_sha256() {
+	local output
+	if command -v sha256sum >/dev/null 2>&1; then
+		output=$(sha256sum "$1") || return 1
+		printf '%s\n' "${output%% *}"
+	else
+		output=$(openssl dgst -sha256 "$1") || return 1
+		printf '%s\n' "${output##* }"
+	fi
+}
+
+verify_archive() {
+	local archive=$1 sidecar=$2 asset=$3 actual
+	checksum=$(awk -v asset="$asset" '
+		NF == 2 && ($2 == asset || $2 == "*" asset) { print tolower($1); count++ }
+		END { if (count != 1) exit 1 }
+	' "$sidecar") || die "invalid checksum file for $asset"
+	printf '%s\n' "$checksum" | grep -Eq '^[0-9a-f]{64}$' || die "invalid published checksum for $asset"
+	actual=$(archive_sha256 "$archive") || die "cannot checksum $asset"
+	[ "$actual" = "$checksum" ] || die "SHA-256 mismatch for $asset"
+}
+
+read_release_record() {
+	release_tag=$(sed -n 's/^version=//p' "$RELEASE_RECORD") || return 1
+	release_sha256=$(sed -n 's/^sha256=//p' "$RELEASE_RECORD") || return 1
+	printf '%s\n' "$release_tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' &&
+		printf '%s\n' "$release_sha256" | grep -Eq '^[0-9a-f]{64}$' &&
+		[ "$(printf '%s\n' "$release_tag" | wc -l)" -eq 1 ] &&
+		[ "$(printf '%s\n' "$release_sha256" | wc -l)" -eq 1 ]
+}
+
+ensure_binary() {
+	[ ! -x "$BIN" ] || return 0
+	[ -z "${MEOW_BIN:-}" ] || die "binary unavailable: $BIN"
+	[ -s "$ARCHIVE" ] || die "missing $ARCHIVE; run install"
+	local member staged actual reported
+	read_release_record || die "invalid release record: $RELEASE_RECORD"
+	actual=$(archive_sha256 "$ARCHIVE") || die "cannot checksum $ARCHIVE"
+	[ "$actual" = "$release_sha256" ] || die "SHA-256 mismatch for $ARCHIVE"
+	member=$(tar -tzf "$ARCHIVE" | grep -E '^meow-v[0-9]+\.[0-9]+\.[0-9]+-[a-z0-9_-]+/meow$') ||
+		die "cannot locate meow in $ARCHIVE"
+	staged=$(mktemp "$RUN/.meow.XXXXXX") || die 'cannot stage runtime binary'
+	if ! tar -xOzf "$ARCHIVE" "$member" > "$staged" || ! chmod 755 "$staged" ||
+		! reported=$("$staged" --version) ||
+		{ [ "$reported" != "meow ${release_tag#v}" ] && [ "$reported" != "meow $release_tag" ]; } ||
+		! mv -f "$staged" "$BIN"; then
+		rm -f "$staged"
+		die 'cannot unpack the runtime binary'
+	fi
+}
+
+latest_core_tag() {
+	local target=$1 index_file=$2
+	download "https://api.github.com/repos/$REPO/releases?per_page=100" "$index_file" ||
+		die 'cannot list custom core releases; supply a version tag to skip the API lookup'
+	# Match only asset URLs for this repository, core tag, and architecture.
+	awk -F '"' -v prefix="$APP_RELEASES/download/core-" -v target="$target" '
+		$2 == "browser_download_url" && index($4, prefix) == 1 {
+			if (split(substr($4, length(prefix) + 1), parts, "/") != 2) next
+			tag = parts[1]
+			if (tag !~ /^v[0-9]+\.[0-9]+\.[0-9]+$/) next
+			asset = "meow-" tag "-" target ".tar.gz"
+			if (parts[2] == asset) archives[tag] = 1
+			if (parts[2] == asset ".sha256") checksums[tag] = 1
+		}
+		END {
+			for (tag in archives) {
+				if (!(tag in checksums)) continue
+				split(substr(tag, 2), version, ".")
+				major = version[1] + 0; minor = version[2] + 0; patch = version[3] + 0
+				if (!latest || major > best_major ||
+				    (major == best_major && minor > best_minor) ||
+				    (major == best_major && minor == best_minor && patch > best_patch)) {
+					latest = tag
+					best_major = major; best_minor = minor; best_patch = patch
+				}
+			}
+			if (!latest) exit 1
+			print latest
+		}
+	' "$index_file" || die "no published custom core with a checksum for $target"
+}
+
+install_binary() {
+	local action=$1 tag=$2 arch target version asset url reported checksum member
+	[ -z "${MEOW_BIN:-}" ] || die 'install and update manage the release archive; unset MEOW_BIN first'
+	if [ "$action" = install ] && [ -s "$ARCHIVE" ]; then
+		ensure_binary
+		reported=$("$BIN" --version) || die "cannot run $BIN; use update to replace it"
+		say "$reported is already installed; use update to replace it"
+		return 0
+	fi
+	arch=$(uname -m) || die 'cannot determine the CPU architecture'
+	case $arch in
+		aarch64|arm64) target=aarch64-unknown-linux-musl ;;
+		armv7l) target=armv7-unknown-linux-musleabihf ;;
+		*) die "no custom core is published for $arch; use MEOW_BIN with a compatible executable" ;;
+	esac
+	need_downloader
+	command -v tar >/dev/null 2>&1 || die 'install needs tar'
+	command -v sha256sum >/dev/null 2>&1 || command -v openssl >/dev/null 2>&1 ||
+		die 'install needs sha256sum or openssl'
+	mkdir -p "$RELEASES" || die "cannot create $RELEASES"
+	install_staging=$(mktemp -d "$RELEASES/.meow-install.XXXXXX") || die "cannot stage an archive in $RELEASES"
+	download_staging=$(mktemp -d "$RUN/.download.XXXXXX") || die 'cannot stage a release download'
+	if [ -z "$tag" ]; then
+		tag=$(latest_core_tag "$target" "$download_staging/releases.json") || exit 1
+	else
+		tag=${tag#core-}
+	fi
+	valid_tag "$tag" || die "expected a core release tag such as v0.31.3, got: $tag"
+	version=${tag#v}
+	if [ -s "$ARCHIVE" ] && read_release_record && [ "$release_tag" = "$tag" ] &&
+		grep -Fxq "source=$REPO" "$RELEASE_RECORD" &&
+		[ "$(archive_sha256 "$ARCHIVE")" = "$release_sha256" ]; then
+		ensure_binary
+		say "meow $version is already installed"
+		return 0
+	fi
+	asset=meow-$tag-$target.tar.gz
+	url=$APP_RELEASES/download/core-$tag/$asset
+	say "downloading $asset"
+	download "$url.sha256" "$download_staging/checksum" || die "cannot download the checksum for $asset"
+	download "$url" "$download_staging/$asset" || die "cannot download $asset"
+	verify_archive "$download_staging/$asset" "$download_staging/checksum" "$asset"
+	member=${asset%.tar.gz}/meow
+	tar -xOzf "$download_staging/$asset" "$member" > "$download_staging/meow" || die "cannot extract $member"
+	chmod 755 "$download_staging/meow" || die 'cannot set binary permissions'
+	reported=$("$download_staging/meow" --version) || die 'downloaded binary cannot run on this router'
+	case $reported in "meow $version"|"meow $tag") ;; *) die "downloaded binary reports unexpected version: $reported" ;; esac
+	if alive; then
+		"$download_staging/meow" -t -d "$DATA" -f "$ACTIVE" || die 'new binary could not validate the active YAML'
+	fi
+	cp "$download_staging/$asset" "$install_staging/release.tar.gz" || die "cannot stage the archive in $DATA"
+	printf 'version=%s\nsha256=%s\nsource=%s\n' "$tag" "$checksum" "$REPO" > "$install_staging/current.release" ||
+		die 'cannot stage the release record'
+	[ "$interrupted" = 0 ] || die 'core installation interrupted'
+	rm -f "$BIN" || die 'cannot invalidate the cached runtime binary'
+	mv -f "$install_staging/release.tar.gz" "$ARCHIVE" || die "cannot install $ARCHIVE"
+	mv -f "$install_staging/current.release" "$RELEASE_RECORD" || die 'cannot record the release; rerun update'
+	mv -f "$download_staging/meow" "$BIN" || die 'release saved; rerun check to unpack its binary'
+	say "installed $reported from $ARCHIVE"
+	if alive; then say 'running process stays on its current binary; use restart to apply the update'; fi
+}
+
+mode_template() {
+	# @embedded-mode-templates@
+	cat "$APP/modes/$1.yaml.in"
+}
+
+render_mode() {
+	local selected=$1 output=$2 overlay
+	overlay=$(mode_template "$selected") || return 1
+	printf '%s\n' "$overlay" | awk -v selected="$selected" -v default_mark="$DEFAULT_OUTBOUND_MARK" \
+		-v dns="$DNS_PORT" -v template_tag="$TEMPLATE_TAG" -v header_tag="$HEADER_TAG" '
+		function fail(message) {
+			print FILENAME ": " message > "/dev/stderr"
+			failed=1
+			exit 1
+		}
+		FILENAME==ARGV[1] {
+			if (FNR==1) {
+				if (NF!=6 || $1!="#" || $2!=template_tag || $3!=selected ||
+				    $4 !~ /^[0-9]+$/ ||
+				    (selected=="tun" && ($5 !~ /^[a-zA-Z0-9_-]+$/ || $6 !~ /^[0-9.]+\/[0-9]+$/)))
+					fail("invalid overlay header")
+				proxy=$4; device=$5; address=$6
+				next
+			}
+			if ($0 ~ /^[ ]*auto-route:/ && $0 != "  auto-route: false") fail("TUN must use manual routing")
+			if ($0 ~ /^[ ]*dns-hijack:/ && $0 != "  dns-hijack: []") fail("use the standalone DNS listener")
+			if ($0 ~ /^[ ]*firewall:/ && $0 != "    firewall: false") fail("the launcher owns firewall rules")
+			managed[$0]++
+			gsub(/@PROXY_PORT@/, proxy)
+			gsub(/@TUN_DEVICE@/, device)
+			gsub(/@TUN_ADDRESS@/, address)
+			fragment[++fragment_count]=$0
+			next
+		}
+		{
+			if ($0 ~ /^(---|\.\.\.)([[:space:]]|$)|^%/) fail("use a single YAML mapping without document markers")
+			if ($0 ~ /^[^[:space:]#-]/ && $0 !~ /^[a-zA-Z0-9_-]+:/) fail("use plain top-level YAML keys")
+			if ($0 ~ /^[a-zA-Z0-9_-]+:/) {
+				section=$0; sub(/:.*/, "", section)
+				if (section ~ /^(tun|redir-port|tproxy-port)$/) fail("move " section " into the managed template")
+				if (section=="routing-mark") {
+					if (mark_seen++ || $0 !~ /^routing-mark: +[0-9]+( +#.*| *)$/) fail("use one decimal routing-mark")
+					mark=$2
+				}
+				if (section=="listeners") {
+					if (existing_listeners++ || $0 !~ /^listeners: *(#.*)?$/) fail("use a block listeners sequence")
+				}
+			}
+			if (section=="dns" && $0 ~ /^  (enable|listen):/) fail("the DNS marker sets enable and listen")
+			if ($0=="  # @gateway-dns@") {
+				if (section!="dns" || dns_seen++) fail("put one DNS marker under dns:")
+				dns_line=NR
+			}
+			if ($0=="# @gateway-listener@" || $0=="  # @gateway-listener@") {
+				if (listener_seen++) fail("use one listener marker")
+				append_listener=($0 ~ /^  /)
+				if (append_listener && section!="listeners") fail("put the indented marker under listeners:")
+				listener_line=NR
+			}
+			if ($0=="# @gateway-tun@") {
+				if (tun_seen++) fail("use one TUN marker")
+				tun_line=NR
+			}
+			base[NR]=$0
+		}
+		END {
+			if (failed) exit 1
+			if (selected=="tun") {
+				if (managed["  auto-route: false"]!=1 || managed["  dns-hijack: []"]!=1 ||
+				    managed["  enable: true"]!=1 || managed["  device: @TUN_DEVICE@"]!=1 ||
+				    managed["  inet4-address: @TUN_ADDRESS@"]!=1) fail("missing managed TUN settings")
+			} else {
+				if (managed["    type: " selected]!=1 || managed["    listen: 0.0.0.0"]!=1 ||
+				    managed["    port: @PROXY_PORT@"]!=1) fail("missing managed listener settings")
+				if (selected=="tproxy" && (managed["    firewall: false"]!=1 ||
+				    managed["    udp: true"]!=1 || managed["    transparent: true"]!=1)) fail("missing managed TPROXY settings")
+			}
+			if (!fragment_count || !dns_seen || !listener_seen || !tun_seen || existing_listeners!=append_listener)
+				fail("missing template markers or mismatched listeners marker; see config.yaml")
+			if (!mark_seen) mark=default_mark
+			print "#", header_tag, selected, proxy, dns, mark, device, address
+			if (!mark_seen) print "routing-mark: " mark
+			for (i in base) if (i>last) last=i
+			for (i=1; i<=last; i++) {
+				if (!(i in base)) continue
+				if (i==dns_line) {
+					print "  enable: true"
+					print "  listen: 0.0.0.0:" dns
+				} else if (i==listener_line || i==tun_line) {
+					if ((selected=="tun") != (i==tun_line)) continue
+					if (selected!="tun" && !append_listener) print "listeners:"
+					for (j=1; j<=fragment_count; j++) print fragment[j]
+				} else print base[i]
+			}
+		}
+	' - "$DATA/config.yaml" > "$output"
+}
+
+default_mode() {
+	local saved file
+	for file in "$SESSION_HEADER" "$RECOVERY_CONFIG"; do
+		if read_config_header "$file"; then printf '%s\n' "$mode"; return 0; fi
+	done
+	if [ -f "$MODE_FILE" ]; then
+		read -r saved < "$MODE_FILE" || die "cannot read $MODE_FILE"
+		case $saved in redir|tproxy|tun) printf '%s\n' "$saved" ;; *) die "invalid mode in $MODE_FILE" ;; esac
+	else
+		printf '%s\n' tproxy
+	fi
+}
+
+read_config_header() {
+	local comment format extra value
+	[ -r "$1" ] && read -r comment format mode proxy_port dns_port outbound_mark device address extra < "$1" || return 1
+	[ "$comment" = '#' ] && [ "$format" = "$HEADER_TAG" ] && [ -z "$extra" ] || return 1
+	case $mode in redir|tproxy|tun) ;; *) return 1 ;; esac
+	for value in "$proxy_port" "$dns_port" "$outbound_mark"; do
+		case $value in ''|*[!0-9]*) return 1 ;; esac
+	done
+	[ "$dns_port" -gt 0 ] && [ "$dns_port" -le 65535 ] &&
+		[ "$outbound_mark" -gt 0 ] && [ "$outbound_mark" -le 4294967295 ] &&
+		[ "$outbound_mark" -ne "$MARK" ] || return 1
+	if [ "$mode" = tun ]; then
+		case $device in ''|-|lo|*[!a-zA-Z0-9_-]*) return 1 ;; esac
+		case $address in */*) ;; *) return 1 ;; esac
+		[ "$proxy_port" = 0 ]
+	else
+		[ "$proxy_port" -gt 0 ] && [ "$proxy_port" -le 65535 ] && [ "$proxy_port" -ne "$dns_port" ] &&
+			[ "$device" = '-' ] && [ "$address" = '-' ]
+	fi
+}
+
+validate_config() {
+	local yaml=$1 tool
+	read_config_header "$yaml" || die "invalid or missing config header: $yaml"
+	ensure_binary
+	for tool in ip iptables; do command -v "$tool" >/dev/null || die "missing $tool"; done
+	ip link show dev "$LAN" >/dev/null 2>&1 || die "missing LAN interface: $LAN"
+	if [ "$mode" = tun ]; then
+		[ -c /dev/net/tun ] || die 'missing /dev/net/tun'
+		[ "$device" != "$LAN" ] || die 'TUN device must differ from the LAN interface'
+	fi
+	if [ "$mode" = tproxy ]; then
+		ipt -t mangle -j TPROXY -h 2>&1 | grep -q -- '--on-port' || die 'iptables lacks the TPROXY target extension'
+	fi
+	"$BIN" -t -d "$DATA" -f "$yaml" || die "config test failed: $yaml"
+	if [ "$mode" = tproxy ]; then check_tproxy_kernel; fi
+}
+
+check_tproxy_kernel() {
+	local probe=MEOW_TP_CHECK_$$ proto result=0
+	# A private chain exercises the real target without intercepting packets.
+	ipt -t mangle -N "$probe" || die 'cannot create the TPROXY kernel probe chain'
+	for proto in tcp udp; do
+		if ! ipt -t mangle -A "$probe" -p "$proto" -j TPROXY \
+			--on-port "$proxy_port" --tproxy-mark "$MARK/0xffffffff"; then
+			result=1
+			break
+		fi
+	done
+	ipt -t mangle -F "$probe" && ipt -t mangle -X "$probe" ||
+		die "could not remove temporary TPROXY probe chain $probe"
+	[ "$interrupted" = 0 ] || die 'TPROXY kernel check interrupted'
+	[ "$result" = 0 ] || die "kernel rejected the IPv4 $proto TPROXY rule; check for xt_TPROXY support in this firmware"
+	say 'kernel accepted IPv4 TCP and UDP TPROXY rules'
+}
+
+cleanup_lock() {
+	local path
+	for path in "${install_staging:-}" "${download_staging:-}" "${config_staging:-}" \
+		"${app_download:-}" "${app_staging:-}"; do
+		[ -z "$path" ] || rm -rf "$path"
+	done
+	rmdir "$RUN/lock"
+}
+
+lock() {
+	[ "$(id -u)" = 0 ] || die 'this command requires root'
+	[ ! -L "$RUN" ] && mkdir -p "$RUN" && [ "$(stat -c '%u:%a' "$RUN")" = 0:700 ] ||
+		die "runtime directory must be owned by root and mode 0700: $RUN"
+	mkdir "$RUN/lock" 2>/dev/null || die "launcher locked: $RUN/lock"
+	trap cleanup_lock EXIT
+	trap 'interrupted=1' HUP INT TERM
+}
+
+stage_app() {
+	local bundle=$1 tag=$2 file
+	mkdir -p "$DATA" || die "cannot create $DATA"
+	app_staging=$(mktemp -d "$DATA/.meowctl-stage.XXXXXX") || die 'cannot stage meowctl in the data directory'
+	# Create files locally so a root install uses the router's ownership and permissions.
+	for file in meowctl config.example.yaml; do
+		tar -xOzf "$bundle" "$file" > "$app_staging/$file" && [ -s "$app_staging/$file" ] ||
+			die "missing or empty bundle file: $file"
+	done
+	sh -n "$app_staging/meowctl" && [ "$(sh "$app_staging/meowctl" version)" = "$tag" ] ||
+		die "meowctl bundle does not match $tag"
+	chmod 755 "$app_staging/meowctl" || die 'cannot set launcher permissions'
+}
+
+activate_app() {
+	[ "$interrupted" = 0 ] || die 'meowctl installation interrupted'
+	mv -f "$app_staging/meowctl" "$LAUNCHER" || die 'cannot replace the meowctl launcher'
+}
+
+bootstrap_app() {
+	local bundle=$1 tag=$2
+	valid_tag "$tag" || die "invalid meowctl release tag: $tag"
+	lock
+	if [ -e "$LAUNCHER" ] || [ -L "$LAUNCHER" ]; then
+		die "$LAUNCHER already exists; use self-update for an installed release"
+	fi
+	stage_app "$bundle" "$tag"
+	if [ ! -e "$DATA/config.yaml" ] && [ ! -L "$DATA/config.yaml" ]; then
+		copy_config "$app_staging/config.example.yaml" "$DATA/config.yaml" || die 'cannot seed config.yaml'
+	fi
+	[ -f "$DATA/config.yaml" ] || die 'config.yaml must be a regular file'
+	activate_app
+	say "installed meowctl $tag at $LAUNCHER"
+	say "run $LAUNCHER install for the meow-rs core, then edit $DATA/config.yaml and check a mode"
+}
+
+self_update() {
+	local tag=$1 url checksum selected
+	lock
+	valid_tag "$MEOWCTL_VERSION" && [ "$0" -ef "$LAUNCHER" ] ||
+		die "run self-update from the installed launcher at $LAUNCHER"
+	need_downloader
+	app_download=$(mktemp -d "$RUN/.self-update.XXXXXX") || die 'cannot stage the meowctl download'
+	if [ -z "$tag" ]; then
+		download "$APP_RELEASES/latest/download/release.txt" "$app_download/release.txt" ||
+			die 'cannot resolve the latest meowctl release; try an explicit tag'
+		tag=$(cat "$app_download/release.txt") || die 'cannot read the latest meowctl tag'
+	fi
+	valid_tag "$tag" || die "invalid meowctl release tag: $tag"
+	if [ "$tag" = "$MEOWCTL_VERSION" ]; then
+		say "meowctl $tag is already installed"
+		return 0
+	fi
+	url=$APP_RELEASES/download/$tag/meowctl.tar.gz
+	download "$url.sha256" "$app_download/checksum" &&
+		download "$url" "$app_download/meowctl.tar.gz" || die "cannot download meowctl $tag and its checksum"
+	verify_archive "$app_download/meowctl.tar.gz" "$app_download/checksum" meowctl.tar.gz
+	stage_app "$app_download/meowctl.tar.gz" "$tag"
+	selected=$(default_mode) || exit 1
+	sh "$app_staging/meowctl" --check-update "$selected" "$app_download/config.yaml" ||
+		die "meowctl $tag could not validate the $selected config"
+	activate_app
+	say "updated meowctl to $tag"
+	if alive; then say 'use restart to apply the new launcher and templates to the running gateway'; fi
+}
+
+uninstall_app() {
+	local purge=$1
+	lock
+	valid_tag "$MEOWCTL_VERSION" && [ "$0" -ef "$LAUNCHER" ] ||
+		die "run uninstall from the installed launcher at $LAUNCHER"
+	stop_session || die 'cleanup incomplete; retry uninstall after resolving the error'
+	[ "$interrupted" = 0 ] || die 'uninstall interrupted'
+	if [ "$purge" = --purge ]; then
+		rm -rf "$DATA/config.yaml" "$MODE_FILE" "$RECOVERY_CONFIG" \
+			"$DATA/providers" "$DATA/ruleset" "$DATA/logbook" "$DATA/traffic" || die 'could not purge meow data'
+	fi
+	rm -rf "$RELEASES" "$RUN/meow" "$RUN/meow.log" "$ACTIVE" "$RENDERED" \
+		"$RUN/logbook" "$RUN/traffic" || die 'could not remove meow cache and runtime files'
+	rm -f "$LAUNCHER" || die 'could not remove meowctl'
+	say 'uninstalled meowctl'
+}
+
+routes() {
+	local output
+	if output=$(ip -4 route show table "$TABLE" 2>&1); then
+		printf '%s\n' "$output"
+	else
+		case $output in
+			*'FIB table does not exist'*) ;;
+			'Dump terminated')
+				# Some firmware prints only this when the requested table is absent.
+				output=$(ip -4 route show table all) || return 1
+				printf '%s\n' "$output" | awk -v table="$TABLE" '
+					{ for (i=1; i<NF; i++) if ($i=="table" && $(i+1)==table) { print; break } }
+				' ;;
+			*) say "$output" >&2; return 1 ;;
+		esac
+	fi
+}
+
+check_ports() {
+	local dns_hex proxy_hex conflict
+	dns_hex=$(printf '%04X' "$dns_port")
+	proxy_hex=$(printf '%04X' "$proxy_port")
+	set -- /proc/net/tcp /proc/net/udp
+	[ ! -r /proc/net/tcp6 ] || set -- "$@" /proc/net/tcp6
+	[ ! -r /proc/net/udp6 ] || set -- "$@" /proc/net/udp6
+	conflict=$(awk -v dns="$dns_hex" -v proxy="$proxy_hex" -v mode="$mode" '
+		FNR>1 {
+			tcp=(FILENAME ~ /tcp6?$/)
+			if (tcp && $4!="0A") next
+			split($2, address, ":")
+			if (address[2]==dns) print (tcp ? "TCP" : "UDP"), "dns"
+			if (mode!="tun" && address[2]==proxy && (tcp || mode=="tproxy"))
+				print (tcp ? "TCP" : "UDP"), "proxy"
+		}
+	' "$@") || die 'cannot inspect listener ports'
+	case $conflict in
+		*' dns'*) die "DNS port $dns_port is already in use" ;;
+		*' proxy'*) die "proxy port $proxy_port is already in use" ;;
+	esac
+}
+
+check_start_conditions() {
+	local table rules
+	[ "$(cat /proc/sys/net/ipv4/ip_forward)" = 1 ] || die 'IPv4 forwarding must already be enabled'
+	check_ports
+	if command -v nft >/dev/null && nft list table inet fw4 >/dev/null 2>&1; then
+		die 'active nftables fw4 firewall; this launcher targets iptables-based OpenWrt'
+	fi
+	for table in mangle nat filter; do
+		rules=$(ipt -t "$table" -S) || die "cannot inspect $table rules"
+		if printf '%s\n' "$rules" | grep -Eq '^-N MEOW_GW_(NAT|ROUTE)$'; then
+			die "gateway chain already exists in the $table table"
+		fi
+	done
+	[ "$mode" != redir ] || return 0
+	rules=$(ip -4 rule show) || die 'cannot read IPv4 policy rules'
+	if printf '%s\n' "$rules" | grep -Eq "^($MAIN_PREF|$PROXY_PREF):"; then
+		die "policy rule priority $MAIN_PREF or $PROXY_PREF is in use"
+	fi
+	rules=$(routes) || die "cannot inspect routing table $TABLE"
+	[ -z "$rules" ] || die "routing table $TABLE is in use"
+	if [ "$mode" = tun ] && ip link show dev "$device" >/dev/null 2>&1; then
+		die "TUN device already exists: $device"
+	fi
+}
+
+process_birth() {
+	local statline
+	statline=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+	set -- ${statline##*) }
+	[ "$#" -ge 20 ] && [ "$1" != Z ] || return 1
+	printf '%s\n' "${20}"
+}
+
+alive() {
+	[ -r "$PROCESS_STATE" ] && read -r pid birth < "$PROCESS_STATE" || return 1
+	case $pid in ''|0|1|*[!0-9]*) return 1 ;; esac
+	[ -n "$birth" ] && [ "$(process_birth "$pid")" = "$birth" ]
+}
+
+terminate() {
+	local n=0
+	if alive; then
+		kill -TERM "$pid" 2>/dev/null || { alive && return 1; }
+		while alive && [ "$n" -lt 15 ]; do sleep 1; n=$((n + 1)); done
+		if alive; then say "Meow pid $pid did not exit after TERM" >&2; return 1; fi
+	fi
+	rm -f "$PROCESS_STATE"
+}
+
+ready() {
+	local inodes dns proxy
+	alive || return 1
+	inodes=$(ls -l "/proc/$pid/fd" 2>/dev/null | sed -n 's/.*socket:\[\([0-9]*\)\]$/\1/p')
+	dns=$(printf '%04X' "$dns_port")
+	proxy=$(printf '%04X' "$proxy_port")
+	awk -v dns="$dns" -v proxy="$proxy" -v mode="$mode" -v inodes="$inodes" '
+		BEGIN { n=split(inodes, items); for (i=1; i<=n; i++) owned[items[i]]=1 }
+		FNR>1 && ($10 in owned) {
+			tcp=FILENAME=="/proc/net/tcp"
+			if (tcp && $4!="0A") next
+			if ($2=="00000000:" dns) { if (tcp) dns_tcp=1; else dns_udp=1 }
+			if ($2=="00000000:" proxy) { if (tcp) proxy_tcp=1; else proxy_udp=1 }
+		}
+		END { exit !(dns_tcp && dns_udp && (mode=="tun" || (proxy_tcp && (mode!="tproxy" || proxy_udp)))) }
+	' /proc/net/tcp /proc/net/udp || return 1
+	[ "$mode" != tun ] || ip -4 addr show dev "$device" | grep -Fq "inet $address "
+}
+
+change_rule() {
+	local verb=$1 table=$2 chain=$3 action=-I rc=0
+	shift 3
+	if [ "$verb" = del ]; then
+		ipt -t "$table" -C "$chain" "$@" >/dev/null 2>&1 || rc=$?
+		case $rc in 0) action=-D ;; 1) ipt -t "$table" -S "$chain" >/dev/null; return ;; *) return "$rc" ;; esac
+	fi
+	ipt -t "$table" "$action" "$chain" "$@"
+}
+
+change_chain() {
+	local verb=$1 table=$2 chain=$3
+	if [ "$verb" = add ]; then
+		ipt -t "$table" -N "$chain"
+	elif ipt -t "$table" -S "$chain" >/dev/null 2>&1; then
+		ipt -t "$table" -F "$chain" && ipt -t "$table" -X "$chain"
+	else
+		ipt -t "$table" -S PREROUTING >/dev/null
+	fi
+}
+
+change_route() {
+	local verb=$1 result
+	if [ "$mode" = tun ]; then
+		set -- default dev "$device"
+	else
+		set -- local default dev lo
+	fi
+	if [ "$verb" = del ]; then
+		result=0
+		route_present || result=$?
+		case $result in 0) ;; 1) return 0 ;; *) return 1 ;; esac
+	fi
+	ip -4 route "$verb" "$@" table "$TABLE"
+}
+
+route_present() {
+	local output
+	output=$(routes) || return 2
+	if [ "$mode" = tun ]; then
+		printf '%s\n' "$output" | grep -Eq "^default dev $device( |$)"
+	else
+		printf '%s\n' "$output" | grep -Eq '^local (default|0\.0\.0\.0/0) dev lo( |$)'
+	fi
+}
+
+change_policy() {
+	local verb=$1 item=$2 pref output
+	if [ "$item" = main-table-rule ]; then
+		pref=$MAIN_PREF
+		set -- lookup main suppress_prefixlength 0
+	else
+		pref=$PROXY_PREF
+		set -- lookup "$TABLE"
+	fi
+	if [ "$verb" = del ]; then
+		output=$(ip -4 rule show) || return 1
+		printf '%s\n' "$output" | grep -q "^$pref:" || return 0
+	fi
+	ip -4 rule "$verb" pref "$pref" iif "$LAN" fwmark "$MARK" "$@"
+}
+
+change_network_step() {
+	local verb=$1 item=$2
+	case $item in
+		nat-chain) change_chain "$verb" nat "$NAT" ;;
+		mangle-chain) change_chain "$verb" mangle "$MANGLE" ;;
+		nat-prerouting-hook) change_rule "$verb" nat PREROUTING -i "$LAN" -j "$NAT" ;;
+		mangle-prerouting-hook) change_rule "$verb" mangle PREROUTING -i "$LAN" -j "$MANGLE" ;;
+		capture-route) change_route "$verb" ;;
+		main-table-rule|capture-table-rule) change_policy "$verb" "$item" ;;
+		lan-to-tun-forward) change_rule "$verb" filter FORWARD -i "$LAN" -o "$device" -m mark --mark "$MARK" -j ACCEPT ;;
+		tun-to-lan-forward) change_rule "$verb" filter FORWARD -i "$device" -o "$LAN" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT ;;
+		*) return 1 ;;
+	esac
+}
+
+add_network_step() {
+	[ "$interrupted" = 0 ] && change_network_step add "$1" || return 1
+	if { printf '%s\n' "$1" && cat "$JOURNAL"; } > "$JOURNAL.next" && mv -f "$JOURNAL.next" "$JOURNAL"; then
+		return 0
+	fi
+	change_network_step del "$1" || say "could not roll back $1" >&2
+	return 1
+}
+
+bypass() {
+	local table=$1 chain=$2 net
+	ipt -t "$table" -A "$chain" -m addrtype --dst-type LOCAL -j RETURN || return 1
+	for net in $EXCLUDE; do
+		ipt -t "$table" -A "$chain" -d "$net" -j RETURN || return 1
+	done
+}
+
+prepare_nat() {
+	local proto
+	add_network_step nat-chain || return 1
+	ipt -t nat -A "$NAT" -m mark --mark "$outbound_mark" -j RETURN || return 1
+	ipt -t nat -A "$NAT" -m addrtype --dst-type BROADCAST,MULTICAST -j RETURN || return 1
+	for proto in udp tcp; do
+		ipt -t nat -A "$NAT" -p "$proto" --dport 53 -j REDIRECT --to-ports "$dns_port" || return 1
+	done
+	[ "$mode" = redir ] || return 0
+	bypass nat "$NAT" && ipt -t nat -A "$NAT" -p tcp -j REDIRECT --to-ports "$proxy_port"
+}
+
+prepare_policy() {
+	local proto
+	add_network_step mangle-chain || return 1
+	ipt -t mangle -A "$MANGLE" -m mark --mark "$outbound_mark" -j RETURN || return 1
+	bypass mangle "$MANGLE" || return 1
+	for proto in udp tcp; do
+		# Leave plain DNS for the later NAT hook, including queries to public resolvers.
+		ipt -t mangle -A "$MANGLE" -p "$proto" --dport 53 -j RETURN || return 1
+		if [ "$mode" = tproxy ]; then
+			ipt -t mangle -A "$MANGLE" -p "$proto" -j TPROXY --on-port "$proxy_port" --tproxy-mark "$MARK/0xffffffff" || return 1
+		else
+			ipt -t mangle -A "$MANGLE" -p "$proto" -j MARK --set-mark "$MARK" || return 1
+		fi
+	done
+	add_network_step capture-route || return 1
+	if [ "$mode" = tun ]; then
+		printf '2\n' > "/proc/sys/net/ipv4/conf/$device/rp_filter" || return 1
+		add_network_step main-table-rule &&
+			add_network_step lan-to-tun-forward &&
+			add_network_step tun-to-lan-forward || return 1
+	fi
+	add_network_step capture-table-rule
+}
+
+configure_firewall() {
+	prepare_nat || return 1
+	if [ "$mode" != redir ]; then prepare_policy || return 1; fi
+	add_network_step nat-prerouting-hook || return 1
+	[ "$mode" = redir ] || add_network_step mangle-prerouting-hook
+}
+
+stop_session() {
+	local item
+	if [ -s "$JOURNAL" ]; then
+		read_config_header "$SESSION_HEADER" && read -r LAN < "$LAN_FILE" || return 1
+		while read -r item; do
+			change_network_step del "$item" || { say "could not remove $item" >&2; return 1; }
+		done < "$JOURNAL"
+	fi
+	# Keep the daemon available if a hook could not be removed.
+	terminate || return 1
+	rm -f "$SESSION_HEADER" "$LAN_FILE" "$JOURNAL" "$JOURNAL.next"
+}
+
+copy_config() {
+	cp "$1" "$2.next" && mv -f "$2.next" "$2"
+}
+
+save_recovery_config() {
+	local saved=''
+	if [ -r "$MODE_FILE" ]; then read -r saved < "$MODE_FILE" || saved=''; fi
+	if [ "$saved" != "$mode" ]; then
+		printf '%s\n' "$mode" > "$MODE_FILE.next" && mv -f "$MODE_FILE.next" "$MODE_FILE" || return 1
+	fi
+	cmp -s "$RECOVERY_CONFIG" "$ACTIVE" && return 0
+	copy_config "$ACTIVE" "$RECOVERY_CONFIG"
+}
+
+prepare_history() {
+	local store data_path run_path
+	[ "$DATA" -ef "$RUN" ] && return 0
+	for store in logbook traffic; do
+		data_path=$DATA/$store
+		run_path=$RUN/$store
+		if [ -L "$data_path" ]; then
+			[ "$(readlink "$data_path")" = "$run_path" ] || continue
+		elif [ -e "$data_path" ]; then
+			continue
+		fi
+		[ ! -L "$run_path" ] && mkdir -p "$run_path" || die "cannot prepare history directory: $run_path"
+		if [ ! -L "$data_path" ]; then
+			ln -s "$run_path" "$data_path" || die "cannot link history directory: $data_path"
+		fi
+	done
+}
+
+session_state_exists() {
+	[ -e "$PROCESS_STATE" ] || [ -s "$JOURNAL" ]
+}
+
+require_stopped() {
+	! session_state_exists || die 'existing session; run stop first'
+}
+
+start_session() {
+	local yaml=$1 child birth n=0
+	require_stopped
+	copy_config "$yaml" "$ACTIVE" || die 'cannot stage runtime YAML'
+	read_config_header "$ACTIVE" || die 'staged config is invalid'
+	check_start_conditions
+	prepare_history
+	head -n 1 "$ACTIVE" > "$SESSION_HEADER" && printf '%s\n' "$LAN" > "$LAN_FILE" &&
+		: > "$JOURNAL" && : > "$RUN/meow.log" || die 'cannot prepare runtime files'
+	(trap '' HUP; exec "$BIN" -d "$DATA" -f "$ACTIVE") >> "$RUN/meow.log" 2>&1 </dev/null &
+	child=$!
+	if birth=$(process_birth "$child") && printf '%s %s\n' "$child" "$birth" > "$PROCESS_STATE"; then
+		while [ "$interrupted" = 0 ] && [ "$n" -lt "$WAIT" ] && alive && ! ready; do
+			sleep 1; n=$((n + 1))
+		done
+		if [ "$interrupted" = 0 ] && ready && configure_firewall && [ "$interrupted" = 0 ] && alive; then
+			if save_recovery_config; then say "$mode active on $LAN (pid $pid)"; return 0; fi
+		fi
+	else
+		kill -TERM "$child" 2>/dev/null || :
+	fi
+	stop_session || die 'startup failed and cleanup is incomplete; retry stop'
+	tail -n 20 "$RUN/meow.log" >&2
+	die 'startup failed; gateway rules removed'
+}
+
+prepare_mode_config() {
+	local selected=$1
+	config_staging=$(mktemp -d "$RUN/.config.XXXXXX") || die 'cannot stage a config'
+	candidate_config=$config_staging/candidate.yaml
+	render_mode "$selected" "$candidate_config" || die "could not render $selected from config.yaml"
+	validate_config "$candidate_config"
+	[ "$interrupted" = 0 ] || die 'config preparation interrupted'
+	mkdir -p "$RENDERED" && copy_config "$candidate_config" "$RENDERED/$selected.yaml" ||
+		die "cannot save rendered $selected config"
+}
+
+restart_session() {
+	local selected=$1 old_lan='' new_lan=$LAN
+	if alive; then
+		read -r old_lan < "$LAN_FILE" || die 'cannot read the running LAN interface'
+		if [ -z "${MEOW_LAN_IF:-}" ]; then new_lan=$old_lan; fi
+	fi
+	LAN=$new_lan
+	prepare_mode_config "$selected"
+	if [ -n "$old_lan" ]; then
+		cp "$ACTIVE" "$config_staging/running.yaml" || die 'cannot snapshot the running session'
+	fi
+	[ "$interrupted" = 0 ] || die 'restart interrupted'
+	stop_session || die 'could not stop the existing session; retry stop'
+	LAN=$new_lan
+	if [ "$interrupted" = 0 ] && (
+		trap - EXIT
+		trap 'interrupted=1' HUP INT TERM
+		start_session "$candidate_config"
+	); then
+		return 0
+	fi
+	if [ -n "$old_lan" ] && ! session_state_exists; then
+		say 'restart failed; restoring the previous config'
+		LAN=$old_lan
+		interrupted=0
+		if (
+			trap - EXIT
+			trap 'interrupted=1' HUP INT TERM
+			validate_config "$config_staging/running.yaml"
+			start_session "$config_staging/running.yaml"
+		); then
+			die 'restart failed; previous config restored'
+		fi
+	fi
+	die 'restart failed; see logs and status'
+}
+
+recover_session() {
+	local recovery_lan=$LAN
+	[ "$interrupted" = 0 ] || die 'recovery interrupted'
+	if session_state_exists; then
+		say 'cleaning up the dead session'
+		stop_session || die 'recovery cleanup incomplete; retry stop'
+		LAN=$recovery_lan
+	fi
+	[ "$interrupted" = 0 ] || die 'recovery interrupted'
+	start_session "$RECOVERY_CONFIG"
+}
+
+status() {
+	alive || { say 'stopped or process exited'; [ ! -s "$JOURNAL" ] || say 'gateway state remains; run stop'; return 1; }
+	read_config_header "$SESSION_HEADER" && read -r LAN < "$LAN_FILE" || die 'missing active configuration or interface state'
+	if ready && ipt -t nat -C PREROUTING -i "$LAN" -j "$NAT" &&
+		{ [ "$mode" = redir ] || { route_present && ipt -t mangle -C PREROUTING -i "$LAN" -j "$MANGLE"; }; }; then
+		say "$mode active on $LAN (pid $pid)"
+	else
+		say "$mode process running, but a listener, firewall hook, or route is missing"
+		return 1
+	fi
+}
+
+interrupted=0
+settings
+case ${1:-help} in
+	install|update) lock; install_binary "$1" "${2:-}" ;;
+	self-update)
+		[ "$#" -le 2 ] || die 'usage: meowctl self-update [tag]'
+		self_update "${2:-}"
+		;;
+	uninstall)
+		[ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && [ "$2" = --purge ]; } || die 'usage: meowctl uninstall [--purge]'
+		uninstall_app "${2:-}"
+		;;
+	version) printf '%s\n' "$MEOWCTL_VERSION" ;;
+	--bootstrap)
+		[ "$#" -eq 3 ] || die 'invalid bootstrap invocation'
+		bootstrap_app "$2" "$3"
+		;;
+	--check-update)
+		[ "$#" -eq 3 ] || die 'invalid candidate validation invocation'
+		render_mode "$2" "$3" && read_config_header "$3" || die 'cannot render the candidate config'
+		if [ -x "$BIN" ]; then "$BIN" -t -d "$DATA" -f "$3"; fi
+		;;
+	check)
+		lock
+		requested=${2:-}
+		case $requested in
+			redir|tproxy|tun) ;;
+			*) die 'choose redir, tproxy, or tun' ;;
+		esac
+		prepare_mode_config "$requested"
+		say "$mode config valid: $RENDERED/$requested.yaml"
+		;;
+	start)
+		lock
+		require_stopped
+		requested=${2:-}
+		if [ -z "$requested" ]; then requested=$(default_mode) || exit 1; fi
+		case $requested in
+			redir|tproxy|tun) ;;
+			*) die 'choose redir, tproxy, or tun' ;;
+		esac
+		prepare_mode_config "$requested"
+		start_session "$candidate_config"
+		;;
+	recover)
+		[ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && [ "$2" = --check ]; } || die 'usage: meowctl recover [--check]'
+		lock
+		if [ "$#" -eq 1 ] && alive; then die 'meow is running; stop it before recovering'; fi
+		[ -s "$RECOVERY_CONFIG" ] || die "no recovery snapshot: $RECOVERY_CONFIG"
+		validate_config "$RECOVERY_CONFIG"
+		if [ "$#" -eq 2 ]; then
+			say "$mode config valid: $RECOVERY_CONFIG"
+		else
+			recover_session
+		fi
+		;;
+	restart)
+		[ "$#" -eq 1 ] || die 'restart keeps the current mode; use stop then start <mode> to switch modes'
+		lock
+		requested=$(default_mode) || exit 1
+		restart_session "$requested"
+		;;
+	stop) lock; stop_session || die 'cleanup incomplete; retry stop'; say 'stopped' ;;
+	status) status ;;
+	logs) if [ "${2:-}" = -f ]; then tail -f "$RUN/meow.log"; else tail -n 100 "$RUN/meow.log"; fi ;;
+	help|-h|--help)
+		printf '%s\n' 'meowctl install|update [vX.Y.Z]  Install or update the meow-rs core binary' \
+			'meowctl self-update [vX.Y.Z]     Update meowctl and its mode templates' \
+			'meowctl uninstall [--purge]     Remove meowctl and its managed files' \
+			'meowctl version' 'meowctl check redir|tproxy|tun' 'meowctl start [redir|tproxy|tun]' \
+			'meowctl restart' 'meowctl recover [--check]' 'meowctl stop|status|logs [-f]' ;;
+	*) die 'unknown command; run meowctl help' ;;
+esac

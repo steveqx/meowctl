@@ -1,0 +1,16 @@
+mode: rule
+log-level: info
+ipv6: false
+
+# @gateway-listener@
+# @gateway-tun@
+
+dns:
+  # @gateway-dns@
+  enhanced-mode: redir-host
+  nameserver:
+    - system
+
+# Add proxies, providers, and routing rules before using this as a proxy gateway.
+rules:
+  - MATCH,DIRECT

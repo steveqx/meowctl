@@ -1,0 +1,56 @@
+name: Publish meowctl
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Launcher version tag, for example v0.1.0'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-meowctl
+
+jobs:
+  publish:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - name: Check out the selected commit
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Package and verify the launcher
+        run: |
+          set -euo pipefail
+          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo 'Enter a stable launcher tag such as v0.1.0.' >&2
+            exit 1
+          fi
+          if git show-ref --verify --quiet "refs/tags/$VERSION"; then
+            echo "Tag $VERSION already exists." >&2
+            exit 1
+          fi
+
+          dist="$RUNNER_TEMP/meowctl-release"
+          sh scripts/package-release.sh "$VERSION" "$dist"
+          cd "$dist"
+          sha256sum -c meowctl.tar.gz.sha256
+
+      - name: Publish the stable launcher release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/meowctl-release"
+          gh release create "$VERSION" install.sh meowctl.tar.gz meowctl.tar.gz.sha256 release.txt \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+            --title "meowctl $VERSION" --notes 'Bootstrap installer and launcher bundle.'

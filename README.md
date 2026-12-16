@@ -1,0 +1,50 @@
+# meowctl
+
+`meowctl` runs meow-rs as an IPv4 LAN gateway on iptables-based Xiaomi OpenWrt.
+
+## Install
+
+Run as root on the router:
+
+```sh
+wget -O- https://github.com/steveqx/meowctl/releases/latest/download/install.sh | sh
+```
+
+The installer verifies its release bundle and installs `/data/meow/meowctl` with a direct-routing example for `config.yaml`. Edit the config, then install the core and check and start a supported mode.
+
+```sh
+cd /data/meow
+./meowctl install
+./meowctl check tproxy
+./meowctl start tproxy
+```
+
+Use `tun` or `redir` if the router lacks TPROXY support. See [the router guide](docs/router.md) for mode selection, configuration, and local installation.
+
+## Manage
+
+Run these commands from `/data/meow`.
+
+| Command | Action |
+| --- | --- |
+| `./meowctl self-update [tag]` | Update the launcher and its embedded mode templates from the `steveqx/meowctl` releases. |
+| `./meowctl install [tag]` | Install the custom core for this router from the `steveqx/meowctl` core releases, or reuse the installed core. |
+| `./meowctl update [tag]` | Update the custom core from the `steveqx/meowctl` core releases. |
+| `./meowctl restart` | Apply staged changes to the running gateway. |
+| `./meowctl uninstall [--purge]` | Stop and remove meowctl. Use `--purge` to also remove its config and standard provider directories. |
+
+## Publish a release
+
+Push the launcher changes to the default branch. In GitHub, open **Actions → Publish meowctl → Run workflow**, select the default branch, and enter a new version such as `v0.1.0`.
+
+The workflow packages the selected commit, verifies the SHA-256, and publishes the four launcher assets as the latest stable release. GitHub creates the version tag on that commit.
+
+To build the same assets locally for testing:
+
+```sh
+sh scripts/package-release.sh v0.1.0 /tmp/meowctl-v0.1.0
+```
+
+## ARM musl core builds
+
+GitHub Actions checks the latest stable `meow-rs` release daily at 02:18 China Standard Time (18:18 UTC). If its `core-vX.Y.Z` release is missing, the workflow builds the upstream tag for `aarch64-unknown-linux-musl` and `armv7-unknown-linux-musleabihf` and publishes both archives and SHA-256 files as a prerelease. `meowctl update` finds the newest core with both files for the router’s architecture. The installer and `self-update` use the latest stable launcher release.

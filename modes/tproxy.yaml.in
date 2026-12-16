@@ -1,0 +1,8 @@
+# meowctl-template-v1 tproxy 18293 - -
+  - name: xiaomi-gateway
+    type: tproxy
+    listen: 0.0.0.0
+    port: @PROXY_PORT@
+    firewall: false
+    transparent: true
+    udp: true
