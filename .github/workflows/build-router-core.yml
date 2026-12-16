@@ -1,0 +1,181 @@
+name: Build ARM musl cores
+
+on:
+  schedule:
+    - cron: '18 18 * * *' # 02:18 China Standard Time on the following day
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-router-core
+
+env:
+  FEATURES: ss,vless,anytls,hysteria2,dns-server,listener-tproxy,listener-tun,external-ui-download
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      upstream_tag: ${{ steps.check.outputs.upstream_tag }}
+    steps:
+      - name: Check latest stable meow-rs release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api repos/meow-rs/meow-rs/releases/latest --jq '.tag_name')
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Unexpected upstream release tag: $tag" >&2
+            exit 1
+          fi
+
+          published=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"core-$tag\" and .draft == false) | .tag_name")
+          if [[ -n "$published" ]]; then
+            echo "The router core for $tag is already published."
+            exit 0
+          fi
+          echo "upstream_tag=$tag" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.upstream_tag != ''
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-unknown-linux-musl, armv7-unknown-linux-musleabihf]
+    env:
+      UPSTREAM_TAG: ${{ needs.check.outputs.upstream_tag }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - name: Check out the upstream release
+        uses: actions/checkout@v5
+        with:
+          repository: meow-rs/meow-rs
+          ref: refs/tags/${{ needs.check.outputs.upstream_tag }}
+          persist-credentials: false
+
+      - name: Set up the upstream Rust toolchain
+        if: matrix.target == 'aarch64-unknown-linux-musl'
+        run: |
+          set -euo pipefail
+          toolchain=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$toolchain" --profile minimal --no-self-update
+          rustup target add --toolchain "$toolchain" "$TARGET"
+
+      - name: Set up Zig
+        if: matrix.target == 'aarch64-unknown-linux-musl'
+        uses: mlugg/setup-zig@v1
+        with:
+          version: '0.13.0'
+
+      - name: Build the ARM64 musl binary
+        if: matrix.target == 'aarch64-unknown-linux-musl'
+        run: |
+          set -euo pipefail
+          cargo install --locked cargo-zigbuild --version 0.23.2
+          cargo zigbuild --release --locked -p meow-app --bin meow \
+            --target "$TARGET" --no-default-features --features "$FEATURES"
+
+      - name: Build the ARMv7 musl binary
+        if: matrix.target == 'armv7-unknown-linux-musleabihf'
+        env:
+          TOOLCHAIN_IMAGE: ghcr.io/rust-cross/rust-musl-cross:armv7-musleabihf-amd64@sha256:c2603200841eac1a6681d7beef44816c9954b0f59952ae7ae96652788287e16f
+        run: |
+          set -euo pipefail
+          script=scripts/build-armv7-musl.sh
+          # Keep upstream's sysroot and BoringSSL workaround. Select our features at its Cargo invocation.
+          if ! grep -Fxq 'cargo build --release --locked --target "$TARGET" --bin meow' "$script"; then
+            echo 'The upstream ARMv7 Cargo invocation changed. Review the custom feature arguments.' >&2
+            exit 1
+          fi
+          sed -i '/^cargo build --release --locked --target "\$TARGET" --bin meow$/s/$/ --no-default-features --features "$FEATURES"/' "$script"
+          docker run --rm -e FEATURES -v "$PWD:/src" -w /src "$TOOLCHAIN_IMAGE" bash "$script"
+
+      - name: Smoke-test the ARMv7 binary under QEMU
+        if: matrix.target == 'armv7-unknown-linux-musleabihf'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user
+          qemu-arm "target/$TARGET/release/meow" --version
+
+      - name: Verify and package the binary
+        run: |
+          set -euo pipefail
+          binary="target/$TARGET/release/meow"
+          format=$(file -b "$binary")
+          echo "$format"
+          case "$TARGET" in
+            aarch64-unknown-linux-musl)
+              [[ "$format" == 'ELF 64-bit LSB'* && "$format" == *'ARM aarch64'* ]]
+              ;;
+            armv7-unknown-linux-musleabihf)
+              [[ "$format" == 'ELF 32-bit LSB'* && "$format" == *'ARM, EABI5'* ]]
+              readelf -h "$binary" | grep -F 'hard-float ABI'
+              ;;
+          esac
+          [[ "$format" == *'statically linked'* || "$format" == *'static-pie linked'* ]]
+
+          name="meow-$UPSTREAM_TAG-$TARGET"
+          mkdir -p "dist/$name"
+          install -m 755 "$binary" "dist/$name/meow"
+          cp LICENSE "dist/$name/"
+          cd dist
+          tar -czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+
+      - name: Store the router archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: router-core-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  publish:
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download both router archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: router-core-*
+          merge-multiple: true
+
+      - name: Publish the core prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TAG: ${{ needs.check.outputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          tag="core-$UPSTREAM_TAG"
+          files=()
+          for target in aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf; do
+            archive="meow-$UPSTREAM_TAG-$target.tar.gz"
+            sha256sum -c "$archive.sha256"
+            files+=("$archive" "$archive.sha256")
+          done
+
+          state=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$tag\") | .draft")
+          if grep -Fxq false <<< "$state"; then
+            echo "$tag is already published."
+          elif grep -Fxq true <<< "$state"; then
+            gh release upload "$tag" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$tag" --draft=false --prerelease --latest=false --repo "$GITHUB_REPOSITORY"
+          else
+            notes=$(printf 'Source: https://github.com/meow-rs/meow-rs/tree/%s\n\nTargets: `aarch64-unknown-linux-musl`, `armv7-unknown-linux-musleabihf`\n\nFeatures: `%s`\n' \
+              "$UPSTREAM_TAG" "$FEATURES")
+            gh release create "$tag" "${files[@]}" --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" --title "meow-rs $UPSTREAM_TAG for ARM64 and ARMv7 musl" --notes "$notes" \
+              --prerelease --latest=false
+          fi
