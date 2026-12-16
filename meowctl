@@ -81,13 +81,17 @@ archive_sha256() {
 	fi
 }
 
-verify_archive() {
-	local archive=$1 sidecar=$2 asset=$3 actual
+read_archive_checksum() {
+	local sidecar=$1 asset=$2
 	checksum=$(awk -v asset="$asset" '
 		NF == 2 && ($2 == asset || $2 == "*" asset) { print tolower($1); count++ }
 		END { if (count != 1) exit 1 }
 	' "$sidecar") || die "invalid checksum file for $asset"
 	printf '%s\n' "$checksum" | grep -Eq '^[0-9a-f]{64}$' || die "invalid published checksum for $asset"
+}
+
+verify_archive() {
+	local archive=$1 asset=$2 actual
 	actual=$(archive_sha256 "$archive") || die "cannot checksum $asset"
 	[ "$actual" = "$checksum" ] || die "SHA-256 mismatch for $asset"
 }
@@ -95,7 +99,7 @@ verify_archive() {
 read_release_record() {
 	release_tag=$(sed -n 's/^version=//p' "$RELEASE_RECORD") || return 1
 	release_sha256=$(sed -n 's/^sha256=//p' "$RELEASE_RECORD") || return 1
-	printf '%s\n' "$release_tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' &&
+	valid_tag "$release_tag" &&
 		printf '%s\n' "$release_sha256" | grep -Eq '^[0-9a-f]{64}$' &&
 		[ "$(printf '%s\n' "$release_tag" | wc -l)" -eq 1 ] &&
 		[ "$(printf '%s\n' "$release_sha256" | wc -l)" -eq 1 ]
@@ -154,7 +158,7 @@ latest_core_tag() {
 }
 
 install_binary() {
-	local action=$1 tag=$2 arch target version asset url reported checksum member
+	local action=$1 tag=$2 arch target asset url reported checksum member
 	[ -z "${MEOW_BIN:-}" ] || die 'install and update manage the release archive; unset MEOW_BIN first'
 	if [ "$action" = install ] && [ -s "$ARCHIVE" ]; then
 		ensure_binary
@@ -181,25 +185,25 @@ install_binary() {
 		tag=${tag#core-}
 	fi
 	valid_tag "$tag" || die "expected a core release tag such as v0.31.3, got: $tag"
-	version=${tag#v}
-	if [ -s "$ARCHIVE" ] && read_release_record && [ "$release_tag" = "$tag" ] &&
-		grep -Fxq "source=$REPO" "$RELEASE_RECORD" &&
-		[ "$(archive_sha256 "$ARCHIVE")" = "$release_sha256" ]; then
-		ensure_binary
-		say "meow $version is already installed"
-		return 0
-	fi
 	asset=meow-$tag-$target.tar.gz
 	url=$APP_RELEASES/download/core-$tag/$asset
-	say "downloading $asset"
 	download "$url.sha256" "$download_staging/checksum" || die "cannot download the checksum for $asset"
+	read_archive_checksum "$download_staging/checksum" "$asset"
+	if [ -s "$ARCHIVE" ] && read_release_record && [ "$release_tag" = "$tag" ] &&
+		grep -Fxq "source=$REPO" "$RELEASE_RECORD" &&
+		[ "$release_sha256" = "$checksum" ] && [ "$(archive_sha256 "$ARCHIVE")" = "$checksum" ]; then
+		ensure_binary
+		say "core-$tag is already installed"
+		return 0
+	fi
+	say "downloading $asset"
 	download "$url" "$download_staging/$asset" || die "cannot download $asset"
-	verify_archive "$download_staging/$asset" "$download_staging/checksum" "$asset"
+	verify_archive "$download_staging/$asset" "$asset"
 	member=${asset%.tar.gz}/meow
 	tar -xOzf "$download_staging/$asset" "$member" > "$download_staging/meow" || die "cannot extract $member"
 	chmod 755 "$download_staging/meow" || die 'cannot set binary permissions'
 	reported=$("$download_staging/meow" --version) || die 'downloaded binary cannot run on this router'
-	case $reported in "meow $version"|"meow $tag") ;; *) die "downloaded binary reports unexpected version: $reported" ;; esac
+	case $reported in "meow ${tag#v}"|"meow $tag") ;; *) die "downloaded binary reports unexpected version: $reported" ;; esac
 	if alive; then
 		"$download_staging/meow" -t -d "$DATA" -f "$ACTIVE" || die 'new binary could not validate the active YAML'
 	fi
@@ -456,7 +460,8 @@ self_update() {
 	url=$APP_RELEASES/download/$tag/meowctl.tar.gz
 	download "$url.sha256" "$app_download/checksum" &&
 		download "$url" "$app_download/meowctl.tar.gz" || die "cannot download meowctl $tag and its checksum"
-	verify_archive "$app_download/meowctl.tar.gz" "$app_download/checksum" meowctl.tar.gz
+	read_archive_checksum "$app_download/checksum" meowctl.tar.gz
+	verify_archive "$app_download/meowctl.tar.gz" meowctl.tar.gz
 	stage_app "$app_download/meowctl.tar.gz" "$tag"
 	selected=$(default_mode) || exit 1
 	sh "$app_staging/meowctl" --check-update "$selected" "$app_download/config.yaml" ||
@@ -475,10 +480,10 @@ uninstall_app() {
 	[ "$interrupted" = 0 ] || die 'uninstall interrupted'
 	if [ "$purge" = --purge ]; then
 		rm -rf "$DATA/config.yaml" "$MODE_FILE" "$RECOVERY_CONFIG" \
-			"$DATA/providers" "$DATA/ruleset" "$DATA/logbook" "$DATA/traffic" || die 'could not purge meow data'
+			"$DATA/providers" "$DATA/ruleset" || die 'could not purge meow data'
 	fi
-	rm -rf "$RELEASES" "$RUN/meow" "$RUN/meow.log" "$ACTIVE" "$RENDERED" \
-		"$RUN/logbook" "$RUN/traffic" || die 'could not remove meow cache and runtime files'
+	rm -rf "$RELEASES" "$RUN/meow" "$RUN/meow.log" "$ACTIVE" "$RENDERED" ||
+		die 'could not remove meow cache and runtime files'
 	rm -f "$LAUNCHER" || die 'could not remove meowctl'
 	say 'uninstalled meowctl'
 }
@@ -756,24 +761,6 @@ save_recovery_config() {
 	copy_config "$ACTIVE" "$RECOVERY_CONFIG"
 }
 
-prepare_history() {
-	local store data_path run_path
-	[ "$DATA" -ef "$RUN" ] && return 0
-	for store in logbook traffic; do
-		data_path=$DATA/$store
-		run_path=$RUN/$store
-		if [ -L "$data_path" ]; then
-			[ "$(readlink "$data_path")" = "$run_path" ] || continue
-		elif [ -e "$data_path" ]; then
-			continue
-		fi
-		[ ! -L "$run_path" ] && mkdir -p "$run_path" || die "cannot prepare history directory: $run_path"
-		if [ ! -L "$data_path" ]; then
-			ln -s "$run_path" "$data_path" || die "cannot link history directory: $data_path"
-		fi
-	done
-}
-
 session_state_exists() {
 	[ -e "$PROCESS_STATE" ] || [ -s "$JOURNAL" ]
 }
@@ -788,7 +775,6 @@ start_session() {
 	copy_config "$yaml" "$ACTIVE" || die 'cannot stage runtime YAML'
 	read_config_header "$ACTIVE" || die 'staged config is invalid'
 	check_start_conditions
-	prepare_history
 	head -n 1 "$ACTIVE" > "$SESSION_HEADER" && printf '%s\n' "$LAN" > "$LAN_FILE" &&
 		: > "$JOURNAL" && : > "$RUN/meow.log" || die 'cannot prepare runtime files'
 	(trap '' HUP; exec "$BIN" -d "$DATA" -f "$ACTIVE") >> "$RUN/meow.log" 2>&1 </dev/null &

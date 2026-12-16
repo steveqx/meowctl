@@ -4,6 +4,10 @@ on:
   schedule:
     - cron: '18 18 * * *' # 02:18 China Standard Time on the following day
   workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: 'Stable meow-rs tag. Leave blank for the latest release.'
+        type: string
 
 permissions:
   contents: read
@@ -12,7 +16,7 @@ concurrency:
   group: build-router-core
 
 env:
-  FEATURES: ss,vless,anytls,hysteria2,dns-server,listener-tproxy,listener-tun,external-ui-download
+  FEATURES: ss,vless,anytls,hysteria2,dns-server,dns-encrypted,listener-tproxy,listener-tun,external-ui-download
 
 jobs:
   check:
@@ -24,14 +28,17 @@ jobs:
         id: check
         env:
           GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.upstream_tag }}
         run: |
           set -euo pipefail
-          tag=$(gh api repos/meow-rs/meow-rs/releases/latest --jq '.tag_name')
+          tag=${REQUESTED_TAG:-}
+          if [[ -z "$tag" ]]; then
+            tag=$(gh api repos/meow-rs/meow-rs/releases/latest --jq '.tag_name')
+          fi
           if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Unexpected upstream release tag: $tag" >&2
             exit 1
           fi
-
           published=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
             --jq ".[] | select(.tag_name == \"core-$tag\" and .draft == false) | .tag_name")
           if [[ -n "$published" ]]; then
@@ -96,13 +103,38 @@ jobs:
           sed -i '/^cargo build --release --locked --target "\$TARGET" --bin meow$/s/$/ --no-default-features --features "$FEATURES"/' "$script"
           docker run --rm -e FEATURES -v "$PWD:/src" -w /src "$TOOLCHAIN_IMAGE" bash "$script"
 
-      - name: Smoke-test the ARMv7 binary under QEMU
-        if: matrix.target == 'armv7-unknown-linux-musleabihf'
+      - name: Check out the launcher and mode templates
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          path: launcher-smoke-test
+          persist-credentials: false
+
+      - name: Smoke-test the core and all routing modes under QEMU
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-user
-          qemu-arm "target/$TARGET/release/meow" --version
+          case "$TARGET" in
+            aarch64-unknown-linux-musl) emulator=qemu-aarch64 ;;
+            armv7-unknown-linux-musleabihf) emulator=qemu-arm ;;
+          esac
+          binary="target/$TARGET/release/meow"
+          reported=$("$emulator" "$binary" --version)
+          case "$reported" in
+            "meow ${UPSTREAM_TAG#v}"|"meow $UPSTREAM_TAG") ;;
+            *) echo "Unexpected core version: $reported" >&2; exit 1 ;;
+          esac
+
+          smoke=$(mktemp -d)
+          trap 'rm -rf "$smoke"' EXIT
+          sed '/^    - system$/c\    - https://1.1.1.1/dns-query\n    - tls://1.1.1.1' \
+            launcher-smoke-test/config.example.yaml > "$smoke/config.yaml"
+          for mode in redir tproxy tun; do
+            MEOW_DIR="$smoke" MEOW_RUN_DIR="$smoke/run" MEOW_BIN="$smoke/render-only" \
+              sh launcher-smoke-test/meowctl --check-update "$mode" "$smoke/$mode.yaml"
+            "$emulator" "$binary" -t -d "$smoke" -f "$smoke/$mode.yaml"
+          done
 
       - name: Verify and package the binary
         run: |
