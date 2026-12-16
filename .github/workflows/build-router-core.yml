@@ -3,6 +3,7 @@ name: Build ARM musl cores
 on:
   schedule:
     - cron: '18 18 * * *' # 02:18 China Standard Time on the following day
+  workflow_dispatch:
 
 permissions:
   contents: read
