@@ -152,7 +152,7 @@ jobs:
           pattern: router-core-*
           merge-multiple: true
 
-      - name: Publish the core prerelease
+      - name: Publish the core release
         env:
           GH_TOKEN: ${{ github.token }}
           UPSTREAM_TAG: ${{ needs.check.outputs.upstream_tag }}
@@ -172,11 +172,11 @@ jobs:
             echo "$tag is already published."
           elif grep -Fxq true <<< "$state"; then
             gh release upload "$tag" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
-            gh release edit "$tag" --draft=false --prerelease --latest=false --repo "$GITHUB_REPOSITORY"
+            gh release edit "$tag" --draft=false --prerelease=false --latest=false --repo "$GITHUB_REPOSITORY"
           else
             notes=$(printf 'Source: https://github.com/meow-rs/meow-rs/tree/%s\n\nTargets: `aarch64-unknown-linux-musl`, `armv7-unknown-linux-musleabihf`\n\nFeatures: `%s`\n' \
               "$UPSTREAM_TAG" "$FEATURES")
             gh release create "$tag" "${files[@]}" --repo "$GITHUB_REPOSITORY" \
               --target "$GITHUB_SHA" --title "meow-rs $UPSTREAM_TAG for ARM64 and ARMv7 musl" --notes "$notes" \
-              --prerelease --latest=false
+              --latest=false
           fi
