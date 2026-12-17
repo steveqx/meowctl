@@ -128,8 +128,15 @@ jobs:
 
           smoke=$(mktemp -d)
           trap 'rm -rf "$smoke"' EXIT
-          mkdir "$smoke/core"
-          sed '/^    - system$/c\    - https://1.1.1.1/dns-query\n    - tls://1.1.1.1' \
+          mkdir -p "$smoke/core/providers" "$smoke/core/ruleset"
+          printf '%s\n' 'proxies:' '  - {name: smoke-ss, type: ss, server: 192.0.2.1, port: 443, cipher: aes-128-gcm, password: smoke-test}' \
+            > "$smoke/core/providers/subscription.yaml"
+          printf '%s\n' 'payload: ["+.example.com"]' > "$smoke/core/ruleset/gfw.yaml"
+          sed -e '/^    - 223\.5\.5\.5$/c\    - https://1.1.1.1/dns-query\n    - tls://1.1.1.1' \
+            -e 's/^    type: http$/    type: file/' \
+            -e '/^    url:/d' \
+            -e 's/^    format: mrs$/    format: yaml/' \
+            -e 's|^    path: ./ruleset/gfw\.mrs$|    path: ./ruleset/gfw.yaml|' \
             launcher-smoke-test/templates/config.example.yaml > "$smoke/config.yaml"
           for mode in redir tproxy tun; do
             MEOWCTL_DIR="$smoke" MEOW_DIR="$smoke/core" MEOW_RUN_DIR="$smoke/run" MEOW_BIN="$smoke/render-only" \

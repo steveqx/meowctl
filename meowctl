@@ -4,13 +4,13 @@ umask 077
 export LC_ALL=C
 
 MEOWCTL_VERSION=development
-DATA=${MEOW_DIR:-/data/meow}
 CTL=${MEOWCTL_DIR:-/data/meowctl}
-RUN=${MEOW_RUN_DIR:-/tmp/meow}
+DATA=${MEOW_DIR:-$CTL/core}
+RUN=${MEOW_RUN_DIR:-/tmp/meowctl}
 BIN=${MEOW_BIN:-$RUN/meow}
 RELEASES=$CTL/releases
-ARCHIVE=$RELEASES/meow-current.tar.gz
-RELEASE_RECORD=$RELEASES/current.release
+CORE_ARCHIVE=$RELEASES/meow-current.tar.gz
+CORE_RELEASE=$RELEASES/current.release
 LAUNCHER=$CTL/meowctl
 REPO=steveqx/meowctl
 APP_RELEASES=https://github.com/$REPO/releases
@@ -20,7 +20,7 @@ MODE_FILE=$CTL/gateway.mode
 RECOVERY_CONFIG=$CTL/recovery.yaml
 LAN=${MEOW_LAN_IF:-br-lan}
 WAIT=${MEOW_WAIT:-60}
-RELEASE_PROXY=${MEOW_RELEASE_PROXY:-}
+RELEASE_PROXY=${RELEASE_PROXY:-}
 MARK=7909
 DEFAULT_OUTBOUND_MARK=18290
 DNS_PORT=18153
@@ -64,7 +64,7 @@ download() {
 }
 
 need_downloader() {
-	case $RELEASE_PROXY in ''|https://*/) ;; *) die 'MEOW_RELEASE_PROXY must be an HTTPS URL prefix ending in /' ;; esac
+	case $RELEASE_PROXY in ''|https://*/) ;; *) die 'RELEASE_PROXY must be an HTTPS URL prefix ending in /' ;; esac
 	command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || die 'downloads need curl or wget'
 }
 
@@ -100,8 +100,8 @@ verify_archive() {
 }
 
 read_release_record() {
-	release_tag=$(sed -n 's/^version=//p' "$RELEASE_RECORD") || return 1
-	release_sha256=$(sed -n 's/^sha256=//p' "$RELEASE_RECORD") || return 1
+	release_tag=$(sed -n 's/^version=//p' "$CORE_RELEASE") || return 1
+	release_sha256=$(sed -n 's/^sha256=//p' "$CORE_RELEASE") || return 1
 	valid_tag "$release_tag" &&
 		printf '%s\n' "$release_sha256" | grep -Eq '^[0-9a-f]{64}$' &&
 		[ "$(printf '%s\n' "$release_tag" | wc -l)" -eq 1 ] &&
@@ -111,15 +111,15 @@ read_release_record() {
 ensure_binary() {
 	[ ! -x "$BIN" ] || return 0
 	[ -z "${MEOW_BIN:-}" ] || die "binary unavailable: $BIN"
-	[ -s "$ARCHIVE" ] || die "missing $ARCHIVE; run install"
+	[ -s "$CORE_ARCHIVE" ] || die "missing $CORE_ARCHIVE; run install"
 	local member staged actual reported
-	read_release_record || die "invalid release record: $RELEASE_RECORD"
-	actual=$(archive_sha256 "$ARCHIVE") || die "cannot checksum $ARCHIVE"
-	[ "$actual" = "$release_sha256" ] || die "SHA-256 mismatch for $ARCHIVE"
-	member=$(tar -tzf "$ARCHIVE" | grep -E '^meow-v[0-9]+\.[0-9]+\.[0-9]+-[a-z0-9_-]+/meow$') ||
-		die "cannot locate meow in $ARCHIVE"
+	read_release_record || die "invalid release record: $CORE_RELEASE"
+	actual=$(archive_sha256 "$CORE_ARCHIVE") || die "cannot checksum $CORE_ARCHIVE"
+	[ "$actual" = "$release_sha256" ] || die "SHA-256 mismatch for $CORE_ARCHIVE"
+	member=$(tar -tzf "$CORE_ARCHIVE" | grep -E '^meow-v[0-9]+\.[0-9]+\.[0-9]+-[a-z0-9_-]+/meow$') ||
+		die "cannot locate meow in $CORE_ARCHIVE"
 	staged=$(mktemp "$RUN/.meow.XXXXXX") || die 'cannot stage runtime binary'
-	if ! tar -xOzf "$ARCHIVE" "$member" > "$staged" || ! chmod 755 "$staged" ||
+	if ! tar -xOzf "$CORE_ARCHIVE" "$member" > "$staged" || ! chmod 755 "$staged" ||
 		! reported=$("$staged" --version) ||
 		{ [ "$reported" != "meow ${release_tag#v}" ] && [ "$reported" != "meow $release_tag" ]; } ||
 		! mv -f "$staged" "$BIN"; then
@@ -163,7 +163,7 @@ latest_core_tag() {
 install_binary() {
 	local action=$1 tag=$2 arch target asset url reported checksum member
 	[ -z "${MEOW_BIN:-}" ] || die 'install and update manage the release archive; unset MEOW_BIN first'
-	if [ "$action" = install ] && [ -s "$ARCHIVE" ]; then
+	if [ "$action" = install ] && [ -s "$CORE_ARCHIVE" ]; then
 		ensure_binary
 		reported=$("$BIN" --version) || die "cannot run $BIN; use update to replace it"
 		say "$reported is already installed; use update to replace it"
@@ -192,9 +192,9 @@ install_binary() {
 	url=$APP_RELEASES/download/core-$tag/$asset
 	download "$url.sha256" "$download_staging/checksum" || die "cannot download the checksum for $asset"
 	read_archive_checksum "$download_staging/checksum" "$asset"
-	if [ -s "$ARCHIVE" ] && read_release_record && [ "$release_tag" = "$tag" ] &&
-		grep -Fxq "source=$REPO" "$RELEASE_RECORD" &&
-		[ "$release_sha256" = "$checksum" ] && [ "$(archive_sha256 "$ARCHIVE")" = "$checksum" ]; then
+	if [ -s "$CORE_ARCHIVE" ] && read_release_record && [ "$release_tag" = "$tag" ] &&
+		grep -Fxq "source=$REPO" "$CORE_RELEASE" &&
+		[ "$release_sha256" = "$checksum" ] && [ "$(archive_sha256 "$CORE_ARCHIVE")" = "$checksum" ]; then
 		ensure_binary
 		say "core-$tag is already installed"
 		return 0
@@ -215,10 +215,10 @@ install_binary() {
 		die 'cannot stage the release record'
 	[ "$interrupted" = 0 ] || die 'core installation interrupted'
 	rm -f "$BIN" || die 'cannot invalidate the cached runtime binary'
-	mv -f "$install_staging/release.tar.gz" "$ARCHIVE" || die "cannot install $ARCHIVE"
-	mv -f "$install_staging/current.release" "$RELEASE_RECORD" || die 'cannot record the release; rerun update'
+	mv -f "$install_staging/release.tar.gz" "$CORE_ARCHIVE" || die "cannot install $CORE_ARCHIVE"
+	mv -f "$install_staging/current.release" "$CORE_RELEASE" || die 'cannot record the release; rerun update'
 	mv -f "$download_staging/meow" "$BIN" || die 'release saved; rerun check to unpack its binary'
-	say "installed $reported from $ARCHIVE"
+	say "installed $reported from $CORE_ARCHIVE"
 	if alive; then say 'running process stays on its current binary; use restart to apply the update'; fi
 }
 
@@ -399,6 +399,9 @@ cleanup_lock() {
 
 lock() {
 	[ "$(id -u)" = 0 ] || die 'this command requires root'
+	if [ "$RUN" = /tmp/meowctl ] && { [ -s /tmp/meow/process.state ] || [ -s /tmp/meow/network.journal ]; }; then
+		die 'session state found in /tmp/meow; stop it with the previous launcher before switching runtime directories'
+	fi
 	[ ! -L "$RUN" ] && mkdir -p "$RUN" && [ "$(stat -c '%u:%a' "$RUN")" = 0:700 ] ||
 		die "runtime directory must be owned by root and mode 0700: $RUN"
 	mkdir "$RUN/lock" 2>/dev/null || die "launcher locked: $RUN/lock"
@@ -454,6 +457,9 @@ bootstrap_app() {
 	fi
 	if [ -e "$DATA/meowctl" ] || [ -L "$DATA/meowctl" ]; then
 		die "legacy launcher found at $DATA/meowctl; follow the migration steps in the router guide"
+	fi
+	if [ "$CTL" = /data/meowctl ] && { [ -e /data/meow/meowctl ] || [ -L /data/meow/meowctl ]; }; then
+		die 'legacy launcher found at /data/meow/meowctl; follow the migration steps in the router guide'
 	fi
 	check_active_path
 	stage_app "$bundle" "$tag"

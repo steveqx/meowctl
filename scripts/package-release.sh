@@ -35,7 +35,7 @@ else
 fi
 printf '%s  %s\n' "$digest" meowctl.tar.gz > "$stage/meowctl.tar.gz.sha256"
 printf '%s\n' "$version" > "$stage/release.txt"
-sed -e "s/@MEOWCTL_TAG@/$version/g" -e "s/@MEOWCTL_SHA256@/$digest/g" "$root/install.sh" > "$stage/install.sh"
+sed -e "s/@MEOWCTL_TAG@/$version/g" -e "s/@MEOWCTL_SHA256@/$digest/g" "$root/scripts/install.sh" > "$stage/install.sh"
 sh -n "$stage/install.sh"
 for asset in install.sh meowctl.tar.gz meowctl.tar.gz.sha256 release.txt; do
 	mv -f "$stage/$asset" "$output/$asset"

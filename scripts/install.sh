@@ -41,8 +41,8 @@ die() {
 }
 
 download() {
-	prefix=${MEOW_RELEASE_PROXY:-}
-	case $prefix in ''|https://*/) ;; *) die 'MEOW_RELEASE_PROXY must be an HTTPS URL prefix ending in /' ;; esac
+	prefix=${RELEASE_PROXY:-}
+	case $prefix in ''|https://*/) ;; *) die 'RELEASE_PROXY must be an HTTPS URL prefix ending in /' ;; esac
 	if command -v curl >/dev/null 2>&1; then
 		curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 20 --max-time 600 -o "$2" "$prefix$1"
 	else

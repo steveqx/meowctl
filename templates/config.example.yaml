@@ -1,16 +1,65 @@
 mode: rule
 log-level: info
 ipv6: false
+unified-delay: true
 
 # @gateway-listener@
 # @gateway-tun@
 
+sniffer:
+  enable: true
+  parse-pure-ip: true
+  override-destination: true
+  sniff:
+    HTTP:
+      ports: [80, 8080]
+    TLS:
+      ports: [443, 8443]
+    QUIC:
+      ports: [443, 8443]
+
 dns:
   # @gateway-dns@
-  enhanced-mode: redir-host
+  enhanced-mode: fake-ip
+  fake-ip-filter-mode: blacklist
+  fake-ip-filter: ['+.*']
   nameserver:
-    - system
+    - 223.5.5.5
+  proxy-server-nameserver: [223.5.5.5]
+  response-rules:
+    - match: 'rule-set:gfw'
+      action: fake-ip
+    - match: '*'
+      action: forward
 
-# Add proxies, providers, and routing rules before using this as a proxy gateway.
+proxy-providers:
+  subscription:
+    type: http
+    # In /data/meowctl/config.yaml, replace this URL with your private
+    # subscription URL. Keep the real URL out of this example and Git.
+    url: 'https://example.invalid/subscription.yaml'
+    path: providers/subscription.yaml
+    interval: 86400
+
+proxy-groups:
+  - name: PROXY
+    type: select
+    include-all: true
+    proxies: [AUTO]
+
+  - name: AUTO
+    type: fallback
+    include-all: true
+    interval: 300
+
+rule-providers:
+  gfw:
+    type: http
+    behavior: domain
+    format: mrs
+    path: ./ruleset/gfw.mrs
+    url: https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/gfw.mrs
+
 rules:
+  - RULE-SET,gfw,PROXY
   - MATCH,DIRECT
