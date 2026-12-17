@@ -3,6 +3,11 @@ log-level: info
 ipv6: false
 unified-delay: true
 
+external-ui: ui
+external-ui-url: 'https://v4.gh-proxy.org/https://github.com/Zephyruso/zashboard/releases/latest/download/dist-no-fonts.zip'
+external-controller: ':9999'
+secret: 'meow'
+
 # @gateway-listener@
 # @gateway-tun@
 
