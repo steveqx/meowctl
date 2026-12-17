@@ -1030,9 +1030,60 @@ status() {
 	fi
 }
 
+show_help() {
+	cat <<EOF
+meowctl manages meow-rs as an IPv4 LAN gateway.
+
+Usage
+  meowctl <command> [arguments]
+  meowctl [help|-h|--help]
+
+Run the gateway
+  check <mode>      Render and validate the config for a routing mode.
+  start [mode]      Render the config and start meow. Defaults to the last
+                    successful mode, or tproxy on a fresh install.
+  restart           Validate edits and restart in the current mode.
+  stop              Stop meow and remove its routing rules.
+  status            Check the process, listeners, and routing rules.
+  logs [-f]         Show the last 100 log lines, or follow the log with -f.
+  recover --check   Validate the recovery snapshot.
+  recover           Start from the recovery snapshot while meow is stopped.
+
+Routing modes
+  redir             REDIRECT for TCP. UDP beyond DNS is forwarded normally.
+  tproxy            TPROXY for TCP and UDP. Needs kernel and iptables support.
+  tun               TUN for TCP and UDP. Requires /dev/net/tun.
+  All modes capture plain DNS on TCP and UDP port 53.
+  To switch modes, run meowctl stop, then meowctl start <mode>.
+
+Startup at reboot
+  boot enable       Start meow automatically in the saved mode at reboot.
+  boot disable      Disable automatic startup.
+  boot status       Report whether automatic startup is enabled.
+
+Install and update
+  install [tag]         Install the meow-rs core or reuse the saved archive.
+  update [tag]          Update the meow-rs core to the latest release or a tag.
+  self-update [tag]     Update meowctl and its templates.
+  version               Show the meowctl version.
+  uninstall [--purge]   Remove meowctl. Use --purge to also remove the saved
+                        config, recovery snapshot, mode, and provider caches.
+
+Paths
+  Editable config   $CONFIG
+  Rendered config   $ACTIVE
+  Recovery config   $RECOVERY_CONFIG
+  Boot log          $RUN/boot.log
+EOF
+}
+
+case ${1:-} in
+	''|help|-h|--help) show_help; exit ;;
+esac
+
 interrupted=0
 settings
-case ${1:-help} in
+case $1 in
 	install|update) lock; install_binary "$1" "${2:-}" ;;
 	boot)
 		[ "$#" -eq 2 ] || die 'usage: meowctl boot enable|disable|status'
@@ -1100,12 +1151,5 @@ case ${1:-help} in
 	stop) lock; stop_session || die 'cleanup incomplete; retry stop'; say 'stopped' ;;
 	status) status ;;
 	logs) if [ "${2:-}" = -f ]; then tail -f "$RUN/meow.log"; else tail -n 100 "$RUN/meow.log"; fi ;;
-	help|-h|--help)
-		printf '%s\n' 'meowctl install|update [vX.Y.Z]  Install or update the meow-rs core binary' \
-			'meowctl self-update [vX.Y.Z]     Update meowctl and its mode templates' \
-			'meowctl boot enable|disable|status  Manage startup at reboot' \
-			'meowctl uninstall [--purge]     Remove meowctl and its managed files' \
-			'meowctl version' 'meowctl check redir|tproxy|tun' 'meowctl start [redir|tproxy|tun]' \
-			'meowctl restart' 'meowctl recover [--check]' 'meowctl stop|status|logs [-f]' ;;
 	*) die 'unknown command; run meowctl help' ;;
 esac

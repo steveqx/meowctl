@@ -29,7 +29,7 @@ Run these commands from `/data/meowctl`.
 
 | Command | Action |
 | --- | --- |
-| `./meowctl self-update [tag]` | Update the launcher and its `templates/` directory from the `steveqx/meowctl` releases. |
+| `./meowctl self-update [tag]` | Update meowctl and its `templates/` directory from the `steveqx/meowctl` releases. |
 | `./meowctl install [tag]` | Install the custom core for this router from the `steveqx/meowctl` core releases, or reuse the installed core. |
 | `./meowctl update [tag]` | Update the custom core from the `steveqx/meowctl` core releases. |
 | `./meowctl restart` | Apply staged changes to the running gateway. |
@@ -38,9 +38,9 @@ Run these commands from `/data/meowctl`.
 
 ## Publish a release
 
-Push the launcher changes to the default branch. In GitHub, open **Actions → Publish meowctl → Run workflow**, select the default branch, and enter a new version such as `v0.1.0`.
+Push the meowctl changes to the default branch. In GitHub, open **Actions → Publish meowctl → Run workflow**, select the default branch, and enter a new version such as `v0.1.0`.
 
-The workflow packages the selected commit, verifies the SHA-256, and publishes the four launcher assets as the latest stable release. GitHub creates the version tag on that commit.
+The workflow packages the selected commit, verifies the SHA-256, and publishes the four meowctl assets as the latest stable release. GitHub creates the version tag on that commit.
 
 To build the same assets locally for testing:
 
@@ -50,7 +50,7 @@ sh scripts/package-release.sh v0.1.0 /tmp/meowctl-v0.1.0
 
 ## ARM musl core builds
 
-GitHub Actions checks the latest stable `meow-rs` release daily at 02:18 China Standard Time (18:18 UTC). If its `core-vX.Y.Z` release is missing, the workflow builds the upstream tag for `aarch64-unknown-linux-musl` and `armv7-unknown-linux-musleabihf` and publishes both archives and SHA-256 files in a regular release. `meowctl update` finds the newest core with both files for the router’s architecture. GitHub’s **Latest** label is reserved for the launcher so the installer and `self-update` resolve to it.
+GitHub Actions checks the latest stable `meow-rs` release daily at 02:18 China Standard Time (18:18 UTC). If its `core-vX.Y.Z` release is missing, the workflow builds the upstream tag for `aarch64-unknown-linux-musl` and `armv7-unknown-linux-musleabihf` and publishes both archives and SHA-256 files in a regular release. `meowctl update` finds the newest core with both files for the router’s architecture. GitHub’s **Latest** label is reserved for meowctl releases so the installer and `self-update` resolve to the latest stable meowctl version.
 
 The custom core includes DoT, DoH over HTTP/1.1, and external dashboard auto-download. Before publishing, the workflow runs each binary under QEMU, checks its reported upstream version, and validates all three rendered routing modes with encrypted DNS configured.
 
