@@ -12,6 +12,10 @@ RELEASES=$CTL/releases
 CORE_ARCHIVE=$RELEASES/meow-current.tar.gz
 CORE_RELEASE=$RELEASES/current.release
 LAUNCHER=$CTL/meowctl
+BOOT_SCRIPT=$CTL/boot.sh
+BOOT_INCLUDE=firewall.meowctl
+SHELL_PROFILE=/etc/profile
+SHELL_ALIAS="alias meowctl='$LAUNCHER' # meowctl"
 REPO=steveqx/meowctl
 APP_RELEASES=https://github.com/$REPO/releases
 case $0 in */*) APP=${0%/*} ;; *) APP=. ;; esac
@@ -391,7 +395,7 @@ check_tproxy_kernel() {
 cleanup_lock() {
 	local path
 	for path in "${install_staging:-}" "${download_staging:-}" "${config_staging:-}" \
-		"${app_download:-}" "${app_staging:-}"; do
+		"${app_download:-}" "${app_staging:-}" "${boot_staging:-}"; do
 		[ -z "$path" ] || rm -rf "$path"
 	done
 	rmdir "$RUN/lock"
@@ -407,6 +411,87 @@ lock() {
 	mkdir "$RUN/lock" 2>/dev/null || die "launcher locked: $RUN/lock"
 	trap cleanup_lock EXIT
 	trap 'interrupted=1' HUP INT TERM
+}
+
+boot_registered() {
+	[ "$(uci -q get "$BOOT_INCLUDE" 2>/dev/null)" = include ] &&
+		[ "$(uci -q get "$BOOT_INCLUDE.path")" = "$BOOT_SCRIPT" ]
+}
+
+boot_enabled() {
+	boot_registered && [ -f "$BOOT_SCRIPT" ] && [ -x "$BOOT_SCRIPT" ] &&
+		[ "$(uci -q get "$BOOT_INCLUDE.type")" = script ] &&
+		[ "$(uci -q get "$BOOT_INCLUDE.enabled")" = 1 ]
+}
+
+update_shell_alias() {
+	local action=$1 staged
+	# The global shortcut belongs to the default installation.
+	[ "$CTL" = /data/meowctl ] || return 0
+	case $action in
+		add) ;;
+		remove) [ -e "$SHELL_PROFILE" ] || return 0 ;;
+	esac
+	[ -f "$SHELL_PROFILE" ] && [ ! -L "$SHELL_PROFILE" ] || return 1
+	# Recognize the alias from earlier boot setup during uninstall as well.
+	if grep -Fxq -e "$SHELL_ALIAS" -e "$SHELL_ALIAS boot" "$SHELL_PROFILE"; then
+		[ "$action" = remove ] || return 0
+	else
+		[ "$?" -eq 1 ] || return 1
+		[ "$action" = add ] || return 0
+	fi
+	staged=$(mktemp "$SHELL_PROFILE.meowctl.XXXXXX") || return 1
+	if cp -p "$SHELL_PROFILE" "$staged" && awk -v line="$SHELL_ALIAS" -v action="$action" '
+		$0 != line && $0 != line " boot" { print }
+		END { if (action == "add") print line }
+	' "$SHELL_PROFILE" > "$staged" && mv -f "$staged" "$SHELL_PROFILE"; then
+		return 0
+	fi
+	rm -f "$staged"
+	return 1
+}
+
+check_boot_config() {
+	local pending
+	command -v uci >/dev/null 2>&1 || die 'boot setup requires OpenWrt UCI'
+	pending=$(uci changes firewall) || die 'cannot read pending firewall changes'
+	[ -z "$pending" ] || die 'finish pending firewall changes before editing the boot hook'
+}
+
+boot_enable() {
+	[ "$CTL" = /data/meowctl ] && [ "$DATA" = "$CTL/core" ] && [ "$RUN" = /tmp/meowctl ] &&
+		[ "$BIN" = "$RUN/meow" ] && [ "$0" -ef "$LAUNCHER" ] ||
+		die 'boot enable requires the default installed layout at /data/meowctl/meowctl'
+	check_boot_config
+	if uci -q get "$BOOT_INCLUDE" >/dev/null && ! boot_registered; then
+		die "firewall section $BOOT_INCLUDE is already in use"
+	fi
+	[ ! -d "$BOOT_SCRIPT" ] || die "boot hook path is a directory: $BOOT_SCRIPT"
+	boot_staging=$(mktemp -d "$CTL/.boot.XXXXXX") || die 'cannot stage the boot hook'
+	printf '%s\n' '#!/bin/sh' \
+		"(trap '' HUP; MEOW_LAN_IF=$LAN exec $LAUNCHER --boot) </dev/null >/dev/null 2>&1 &" \
+		> "$boot_staging/boot.sh" && chmod 755 "$boot_staging/boot.sh" &&
+		mv -f "$boot_staging/boot.sh" "$BOOT_SCRIPT" || die 'cannot write the boot hook'
+	if ! boot_enabled; then
+		if ! uci set "$BOOT_INCLUDE=include" || ! uci set "$BOOT_INCLUDE.type=script" ||
+			! uci set "$BOOT_INCLUDE.path=$BOOT_SCRIPT" || ! uci set "$BOOT_INCLUDE.enabled=1" ||
+			! uci commit firewall; then
+			uci -q revert "$BOOT_INCLUDE"
+			die 'cannot register the boot hook'
+		fi
+	fi
+	say 'startup at reboot enabled'
+}
+
+boot_disable() {
+	if boot_registered; then
+		check_boot_config
+		if ! uci delete "$BOOT_INCLUDE" || ! uci commit firewall; then
+			uci -q revert "$BOOT_INCLUDE"
+			die 'cannot remove the boot hook'
+		fi
+	fi
+	rm -f "$BOOT_SCRIPT" || die 'cannot remove the boot script'
 }
 
 stage_app() {
@@ -469,6 +554,7 @@ bootstrap_app() {
 	fi
 	[ -f "$CONFIG" ] || die "$CONFIG must be a regular file"
 	activate_app
+	update_shell_alias add || say "could not add the shell shortcut to $SHELL_PROFILE" >&2
 	say "installed meowctl $tag at $LAUNCHER"
 	say "run $LAUNCHER install for the meow-rs core, then edit $CONFIG and check a mode"
 }
@@ -511,13 +597,15 @@ uninstall_app() {
 		die "run uninstall from the installed launcher at $LAUNCHER"
 	stop_session || die 'cleanup incomplete; retry uninstall after resolving the error'
 	[ "$interrupted" = 0 ] || die 'uninstall interrupted'
+	if [ -e "$BOOT_SCRIPT" ] || boot_registered; then boot_disable; fi
 	if [ "$purge" = --purge ]; then
 		rm -rf "$CONFIG" "$MODE_FILE" "$RECOVERY_CONFIG" \
 			"$DATA/providers" "$DATA/ruleset" || die 'could not purge meow data'
 	fi
-	rm -rf "$RELEASES" "$CTL/templates" "$RUN/meow" "$RUN/meow.log" "$RENDERED" ||
+	rm -rf "$RELEASES" "$CTL/templates" "$RUN/meow" "$RUN/meow.log" "$RUN/boot.log" "$RUN/boot.attempted" "$RENDERED" ||
 		die 'could not remove meow cache and runtime files'
 	if read_config_header "$ACTIVE"; then rm -f "$ACTIVE" || die 'could not remove generated config'; fi
+	update_shell_alias remove || die "could not remove the shell shortcut from $SHELL_PROFILE"
 	rm -f "$LAUNCHER" || die 'could not remove meowctl'
 	say 'uninstalled meowctl'
 }
@@ -849,6 +937,35 @@ prepare_mode_config() {
 		die "cannot save rendered $selected config"
 }
 
+start_mode() {
+	local requested=${1:-}
+	require_stopped
+	if [ -z "$requested" ]; then requested=$(default_mode) || exit 1; fi
+	case $requested in
+		redir|tproxy|tun) ;;
+		*) die 'choose redir, tproxy, or tun' ;;
+	esac
+	prepare_mode_config "$requested"
+	start_session "$candidate_config"
+}
+
+run_boot() {
+	local elapsed=0
+	boot_enabled || return 0
+	lock
+	[ ! -e "$RUN/boot.attempted" ] || return 0
+	exec >> "$RUN/boot.log" 2>&1
+	: > "$RUN/boot.attempted" || die 'cannot record the boot attempt'
+	if session_state_exists; then return 0; fi
+	while ! ip -4 addr show dev "$LAN" scope global 2>/dev/null | grep -q ' inet '; do
+		[ "$interrupted" = 0 ] || die 'boot startup interrupted'
+		[ "$elapsed" -lt "$WAIT" ] || die "timed out waiting for IPv4 on $LAN"
+		sleep 1
+		elapsed=$((elapsed + 1))
+	done
+	start_mode
+}
+
 restart_session() {
 	local selected=$1 old_lan='' new_lan=$LAN
 	check_active_path
@@ -917,6 +1034,22 @@ interrupted=0
 settings
 case ${1:-help} in
 	install|update) lock; install_binary "$1" "${2:-}" ;;
+	boot)
+		[ "$#" -eq 2 ] || die 'usage: meowctl boot enable|disable|status'
+		command -v uci >/dev/null 2>&1 || die 'boot setup requires OpenWrt UCI'
+		case $2 in
+			enable) lock; boot_enable ;;
+			disable) lock; boot_disable; say 'startup at reboot disabled' ;;
+			status)
+				if boot_enabled; then say 'startup at reboot enabled'; else say 'startup at reboot disabled'; fi
+				;;
+			*) die 'usage: meowctl boot enable|disable|status' ;;
+		esac
+		;;
+	--boot)
+		[ "$#" -eq 1 ] || die 'invalid boot invocation'
+		run_boot
+		;;
 	self-update)
 		[ "$#" -le 2 ] || die 'usage: meowctl self-update [tag]'
 		self_update "${2:-}"
@@ -945,18 +1078,7 @@ case ${1:-help} in
 		prepare_mode_config "$requested"
 		say "$mode config valid: $RENDERED/$requested.yaml"
 		;;
-	start)
-		lock
-		require_stopped
-		requested=${2:-}
-		if [ -z "$requested" ]; then requested=$(default_mode) || exit 1; fi
-		case $requested in
-			redir|tproxy|tun) ;;
-			*) die 'choose redir, tproxy, or tun' ;;
-		esac
-		prepare_mode_config "$requested"
-		start_session "$candidate_config"
-		;;
+	start) lock; start_mode "${2:-}" ;;
 	recover)
 		[ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && [ "$2" = --check ]; } || die 'usage: meowctl recover [--check]'
 		lock
@@ -981,6 +1103,7 @@ case ${1:-help} in
 	help|-h|--help)
 		printf '%s\n' 'meowctl install|update [vX.Y.Z]  Install or update the meow-rs core binary' \
 			'meowctl self-update [vX.Y.Z]     Update meowctl and its mode templates' \
+			'meowctl boot enable|disable|status  Manage startup at reboot' \
 			'meowctl uninstall [--purge]     Remove meowctl and its managed files' \
 			'meowctl version' 'meowctl check redir|tproxy|tun' 'meowctl start [redir|tproxy|tun]' \
 			'meowctl restart' 'meowctl recover [--check]' 'meowctl stop|status|logs [-f]' ;;

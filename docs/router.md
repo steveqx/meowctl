@@ -28,6 +28,21 @@ cd /data/meowctl
 - `logs` prints the current log. Use `logs -f` to follow it. A new start replaces the log.
 - `recover --check` validates `/data/meowctl/recovery.yaml`. If meow is down, `recover` removes any remaining session rules and starts from that snapshot. The snapshot survives reboot and is refreshed after a successful start when its contents change.
 
+Bootstrap adds the `meowctl` alias to `/etc/profile` for new login shells. On Xiaomi firmware that resets `/etc/profile` at reboot, use `/data/meowctl/meowctl` after reboot.
+
+### Startup at reboot
+
+On Xiaomi firmware with iptables-based OpenWrt, use the installation at `/data/meowctl/meowctl` with the default core and runtime directories. Disable ShellCrash autostart through its own menu if it uses the same LAN bridge.
+
+```sh
+cd /data/meowctl
+./meowctl boot enable
+./meowctl boot status
+./meowctl boot disable
+```
+
+`boot enable` registers a `firewall.meowctl` include for the generated `/data/meowctl/boot.sh`. At boot the hook calls `meowctl --boot` in the background, waits for an IPv4 address on the LAN bridge, and starts the saved routing mode once per boot. Read `/tmp/meowctl/boot.log` for startup diagnostics. `boot disable` clears the hook. Use `stop` to stop the current session.
+
 ### Install from local files
 
 If the router cannot reach the meowctl release, download `install.sh` and `meowctl.tar.gz` from the same release on a workstation and copy them to the router.
@@ -47,7 +62,7 @@ Stop meow with the installed launcher before upgrading from a version that uses 
 
 `./meowctl self-update [tag]` downloads a stable meowctl release, verifies its checksum, and renders the existing config with the staged launcher. If the core executable is available, it also runs a config test before replacing the launcher. `./meowctl version` prints the installed launcher tag. Run `./meowctl restart` to apply the new launcher and templates to a running gateway.
 
-`./meowctl uninstall` stops the gateway, cleans up its rules, and removes the launcher, templates, core cache, generated config, and session runtime files. `./meowctl uninstall --purge` also removes the editable config, saved mode, recovery snapshot, and the standard provider caches.
+`./meowctl uninstall` stops the gateway, cleans up its rules, and removes the launcher, shell shortcut, templates, core cache, generated config, and session runtime files. `./meowctl uninstall --purge` also removes the editable config, saved mode, recovery snapshot, and the standard provider caches.
 
 ### Binary updates
 
