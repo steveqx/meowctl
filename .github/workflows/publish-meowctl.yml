@@ -1,40 +1,39 @@
 name: Publish meowctl
 
 on:
-  workflow_dispatch:
-    inputs:
-      version:
-        description: 'Launcher version tag, for example v0.1.0'
-        required: true
-        type: string
+  push:
+    branches: [main]
+    paths:
+      - 'meowctl'
+      - 'templates/**'
+      - 'scripts/install.sh'
+      - 'scripts/package-release.sh'
+      - 'tests/**'
+      - '.github/workflows/publish-meowctl.yml'
 
 permissions:
   contents: write
 
 concurrency:
   group: publish-meowctl
+  queue: max
 
 jobs:
   publish:
-    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     env:
-      VERSION: ${{ inputs.version }}
+      VERSION: v0.2.${{ github.run_number }}
     steps:
-      - name: Check out the selected commit
+      - name: Check out the pushed commit
         uses: actions/checkout@v5
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Package and verify the launcher
+      - name: Package and verify meowctl
         run: |
           set -euo pipefail
-          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo 'Enter a stable launcher tag such as v0.1.0.' >&2
-            exit 1
-          fi
           if git show-ref --verify --quiet "refs/tags/$VERSION"; then
             echo "Tag $VERSION already exists." >&2
             exit 1
@@ -45,12 +44,22 @@ jobs:
           cd "$dist"
           sha256sum -c meowctl.tar.gz.sha256
 
-      - name: Publish the stable launcher release
+      - name: Test the gateway lifecycle and packaged release
+        run: |
+          MEOWCTL_TEST_RELEASE="$RUNNER_TEMP/meowctl-release" \
+            python3 -B -m unittest discover -s tests -p '*.py' -v
+
+      - name: Publish the meowctl release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # An older queued or retried run must not replace a newer build as Latest.
+          latest=$(git tag --list 'v0.2.*' | awk -F. -v run="$GITHUB_RUN_NUMBER" '
+            /^v0\.2\.[0-9]+$/ && $3 + 0 > run { newer = 1 }
+            END { print newer ? "false" : "true" }
+          ')
           cd "$RUNNER_TEMP/meowctl-release"
           gh release create "$VERSION" install.sh meowctl.tar.gz meowctl.tar.gz.sha256 release.txt \
-            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
-            --title "meowctl $VERSION" --notes 'Bootstrap installer and launcher bundle.'
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest="$latest" \
+            --title "meowctl $VERSION" --notes "Bootstrap installer and meowctl bundle for commit $GITHUB_SHA."

@@ -160,10 +160,8 @@ ensure_binary() {
 	fi
 }
 
-latest_core_tag() {
+core_tag_on_page() {
 	local target=$1 index_file=$2
-	download "https://api.github.com/repos/$REPO/releases?per_page=100" "$index_file" ||
-		die 'cannot list custom core releases; supply a version tag to skip the API lookup'
 	# Match only asset URLs for this repository, core tag, and architecture.
 	awk -F '"' -v prefix="$APP_RELEASES/download/core-" -v target="$target" '
 		$2 == "browser_download_url" && index($4, prefix) == 1 {
@@ -189,7 +187,19 @@ latest_core_tag() {
 			if (!latest) exit 1
 			print latest
 		}
-	' "$index_file" || die "no published custom core with a checksum for $target"
+	' "$index_file"
+}
+
+latest_core_tag() {
+	local target=$1 index_file=$2 page=1
+	while :; do
+		download "https://api.github.com/repos/$REPO/releases?per_page=100&page=$page" "$index_file" ||
+			die 'cannot list custom core releases; supply a version tag to skip the API lookup'
+		if core_tag_on_page "$target" "$index_file"; then return 0; fi
+		grep -Eq '^[[:space:]]*"tag_name":' "$index_file" || break
+		page=$((page + 1))
+	done
+	die "no published custom core with a checksum for $target"
 }
 
 install_binary() {

@@ -38,14 +38,14 @@ Run these commands from `/data/meowctl`, or call `/data/meowctl/meowctl` from an
 
 ## Publish a release
 
-Push the meowctl changes to the default branch. In GitHub, open **Actions → Publish meowctl → Run workflow**, select the default branch, and enter a new version such as `v0.1.0`.
+Push changes to `main`. A push that changes meowctl, its templates, the packaging scripts, the tests, or the publish workflow triggers one release build. If the push contains several commits, the workflow builds the last commit in the push.
 
-The workflow packages the selected commit, verifies the SHA-256, and publishes the four meowctl assets as the latest stable release. GitHub creates the version tag on that commit.
+The workflow runs the lifecycle tests, verifies the bundle SHA-256, and publishes the four meowctl assets. It generates the tag from the Actions run number, for example `v0.2.42`, and attaches it to the commit it built. Run `./meowctl self-update` on a router to install the latest published build, or pass a tag to select a specific build.
 
 To build the same assets locally for testing:
 
 ```sh
-sh scripts/package-release.sh v0.1.0 /tmp/meowctl-v0.1.0
+sh scripts/package-release.sh v0.2.42 /tmp/meowctl-v0.2.42
 ```
 
 ## ARM musl core builds

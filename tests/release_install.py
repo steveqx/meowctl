@@ -1,0 +1,164 @@
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from router_lifecycle import FLOCK_FALLBACK, PROJECT
+
+
+class ReleaseInstall(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        workspace = tempfile.TemporaryDirectory(prefix='meowctl-bundles-')
+        cls.addClassCleanup(workspace.cleanup)
+        root = Path(workspace.name)
+        cls.previous = root / 'previous'
+        cls.package('v0.1.99', cls.previous)
+        packaged = os.environ.get('MEOWCTL_TEST_RELEASE')
+        cls.latest = Path(packaged).resolve() if packaged else root / 'latest'
+        if not packaged:
+            cls.package('v0.2.99', cls.latest)
+        cls.version = (cls.latest / 'release.txt').read_text().strip()
+
+    @staticmethod
+    def package(version, destination):
+        subprocess.run(['sh', PROJECT / 'scripts/package-release.sh', version, destination],
+                       check=True, capture_output=True, text=True, timeout=20)
+
+    def setUp(self):
+        workspace = tempfile.TemporaryDirectory(prefix='meowctl-release-test-')
+        self.addCleanup(workspace.cleanup)
+        root = Path(workspace.name)
+        self.installation = root / 'installed'
+        self.core = self.installation / 'core'
+        self.launcher = self.installation / 'meowctl'
+        self.config = self.installation / 'config.yaml'
+        self.requests = root / 'http.log'
+        self.remote = root / 'releases'
+        self.remote.mkdir()
+        shutil.copytree(self.previous, self.remote / 'v0.1.99')
+        shutil.copytree(self.latest, self.remote / self.version)
+        (self.remote / 'latest').symlink_to(self.version, target_is_directory=True)
+        tools = root / 'bin'
+        tools.mkdir()
+        self.tool(tools / 'id', "printf '0\\n'")
+        self.tool(tools / 'stat', "printf '0:700\\n'")
+        if not shutil.which('flock'):
+            flock = tools / 'flock'
+            flock.write_text(f'#!{sys.executable}\n{FLOCK_FALLBACK}')
+            flock.chmod(0o755)
+        self.tool(tools / 'curl', r'''
+set -eu
+while [ "$#" -gt 0 ]; do
+    case $1 in
+        -o) output=$2; shift ;;
+        https://github.com/steveqx/meowctl/releases/*) path=${1#*/releases/} ;;
+    esac
+    shift
+done
+printf '%s\n' "$path" >> "$TEST_HTTP_LOG"
+case $path in
+    latest/download/release.txt) source=latest/release.txt ;;
+    download/*) source=${path#download/} ;;
+    *) exit 1 ;;
+esac
+cp "$TEST_RELEASES/$source" "$output"
+''')
+        self.env = dict(os.environ, PATH=f'{tools}:{os.environ["PATH"]}', MEOWCTL_DIR=str(self.installation),
+                        MEOW_DIR=str(self.core), MEOW_RUN_DIR=str(root / 'run'), MEOW_BIN=str(root / 'test-core'),
+                        MEOW_LAN_IF='br-lan', MEOW_WAIT='5', RELEASE_PROXY='',
+                        TEST_HTTP_LOG=str(self.requests), TEST_RELEASES=str(self.remote))
+
+    @staticmethod
+    def tool(path, body):
+        path.write_text('#!/bin/sh\n' + body + '\n')
+        path.chmod(0o755)
+
+    def run_shell(self, *args, code=0, **env):
+        result = subprocess.run(['sh', *args], env={**self.env, **env},
+                                text=True, capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, code, (args, result.stdout, result.stderr))
+        return result
+
+    def installed_files(self):
+        files = [self.launcher, self.config, *sorted((self.installation / 'templates').iterdir())]
+        return {file.relative_to(self.installation): file.read_bytes() for file in files}
+
+    def test_published_installer_downloads_and_installs_its_exact_bundle(self):
+        self.run_shell(self.latest / 'install.sh')
+        self.assertEqual(self.requests.read_text().splitlines(), [f'download/{self.version}/meowctl.tar.gz'])
+        self.assertEqual(self.run_shell(self.launcher, 'version').stdout.strip(), self.version)
+        self.assertTrue(os.access(self.launcher, os.X_OK))
+        self.assertEqual(self.config.read_bytes(), (PROJECT / 'templates/config.example.yaml').read_bytes())
+        for template in (PROJECT / 'templates').iterdir():
+            self.assertEqual((self.installation / 'templates' / template.name).read_bytes(), template.read_bytes())
+
+    def test_installed_bundle_renders_each_routing_mode(self):
+        self.run_shell(self.latest / 'install.sh', self.latest / 'meowctl.tar.gz')
+        for mode in ('redir', 'tproxy', 'tun'):
+            with self.subTest(mode=mode):
+                rendered = self.core / f'{mode}.yaml'
+                self.run_shell(self.launcher, '--check-update', mode, rendered)
+                text = rendered.read_text()
+                self.assertEqual(text.splitlines()[0].split()[2], mode)
+                self.assertIn('  listen: 0.0.0.0:18153\n', text)
+                if mode == 'tun':
+                    self.assertIn('\n  auto-route: false\n', text)
+                else:
+                    self.assertIn(f'    type: {mode}\n', text)
+                self.assertNotIn('@gateway-', text)
+
+    def test_bootstrap_rejects_corrupt_bundle_before_installing(self):
+        archive = self.remote / self.version / 'meowctl.tar.gz'
+        with archive.open('ab') as file:
+            file.write(b'corrupt')
+        result = self.run_shell(self.latest / 'install.sh', archive, code=1)
+        self.assertIn('SHA-256 mismatch', result.stderr)
+        self.assertFalse(self.installation.exists())
+
+    def test_self_update_preserves_local_data_and_skips_current_version(self):
+        self.run_shell(self.previous / 'install.sh', self.previous / 'meowctl.tar.gz')
+        config = self.config.read_bytes() + b'\n# local settings\n'
+        self.config.write_bytes(config)
+        snapshot = self.installation / 'recovery.yaml'
+        self.run_shell(self.launcher, '--check-update', 'redir', snapshot)
+        recovery = snapshot.read_bytes()
+        old_template = self.installation / 'templates' / 'previous-only.yaml'
+        old_template.write_text('# older template\n')
+        self.assertIn(f'updated meowctl to {self.version}', self.run_shell(self.launcher, 'self-update').stdout)
+        self.assertFalse(old_template.exists())
+        self.assertTrue((self.installation / 'templates' / 'redir.yaml.in').is_file())
+        self.assertEqual(self.config.read_bytes(), config)
+        self.assertEqual(snapshot.read_bytes(), recovery)
+        self.assertEqual(self.run_shell(self.launcher, 'version').stdout.strip(), self.version)
+        self.assertEqual(self.requests.read_text().splitlines(), [
+            'latest/download/release.txt', f'download/{self.version}/meowctl.tar.gz.sha256',
+            f'download/{self.version}/meowctl.tar.gz',
+        ])
+        self.requests.unlink()
+        self.assertIn('already installed', self.run_shell(self.launcher, 'self-update').stdout)
+        self.assertEqual(self.requests.read_text().splitlines(), ['latest/download/release.txt'])
+        self.run_shell(self.launcher, 'self-update', 'v0.1.99')
+        self.assertEqual(self.run_shell(self.launcher, 'version').stdout.strip(), 'v0.1.99')
+        self.assertEqual(self.config.read_bytes(), config)
+
+    def test_self_update_leaves_installation_intact_when_validation_fails(self):
+        self.run_shell(self.previous / 'install.sh', self.previous / 'meowctl.tar.gz')
+        before = self.installed_files()
+        for failure in ('checksum', 'core validation'):
+            with self.subTest(failure=failure):
+                archive = self.remote / self.version / 'meowctl.tar.gz'
+                shutil.copyfile(self.latest / archive.name, archive)
+                if failure == 'checksum':
+                    with archive.open('ab') as file:
+                        file.write(b'corrupt')
+                    expected = 'SHA-256 mismatch'
+                else:
+                    self.tool(Path(self.env['MEOW_BIN']), 'exit 1')
+                    expected = 'could not validate the tproxy config'
+                result = self.run_shell(self.launcher, 'self-update', self.version, code=1)
+                self.assertIn(expected, result.stderr)
+                self.assertEqual(self.installed_files(), before)
