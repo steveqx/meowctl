@@ -9,7 +9,7 @@ DATA=${MEOW_DIR:-$CTL/core}
 RUN=${MEOW_RUN_DIR:-/tmp/meowctl}
 BIN=${MEOW_BIN:-$RUN/meow}
 RELEASES=$CTL/releases
-CORE_ARCHIVE=$RELEASES/meow-current.tar.gz
+LEGACY_ARCHIVE=$RELEASES/meow-current.tar.gz
 CORE_RELEASE=$RELEASES/current.release
 LAUNCHER=$CTL/meowctl
 BOOT_SCRIPT=$CTL/boot.sh
@@ -18,7 +18,6 @@ REPO=steveqx/meowctl
 APP_RELEASES=https://github.com/$REPO/releases
 case $0 in */*) APP=${0%/*} ;; *) APP=. ;; esac
 CONFIG=$CTL/config.yaml
-MODE_FILE=$CTL/gateway.mode
 RECOVERY_CONFIG=$CTL/recovery.yaml
 LAN=${MEOW_LAN_IF:-br-lan}
 WAIT=${MEOW_WAIT:-60}
@@ -35,15 +34,28 @@ ACTIVE=$DATA/config.yaml
 RENDERED=$RUN/rendered
 PROCESS_STATE=$RUN/process.state
 SESSION_HEADER=$RUN/session.header
-LAN_FILE=$RUN/lan.interface
 JOURNAL=$RUN/network.journal
+LOG=$RUN/meow.log
 TEMPLATE_TAG=meowctl-template-v1
 HEADER_TAG=meowctl-v1
 EXCLUDE='0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4'
 
 say() { printf 'meowctl: %s\n' "$*"; }
 die() { say "$*" >&2; exit 1; }
-ipt() { iptables -w "$@"; }
+ipt() { iptables -w 3 "$@"; }
+
+timeout_cmd() {
+	if command -v timeout >/dev/null 2>&1; then timeout "$@"; else busybox timeout "$@"; fi
+}
+
+test_core_config() {
+	# Xiaomi's BusyBox 1.25 uses -t, unlike newer BusyBox and GNU timeout.
+	if timeout_cmd --help 2>&1 | grep -q -- '-t SECS'; then
+		timeout_cmd -t "$WAIT" -s KILL "$1" -t -d "$DATA" -f "$2" 8>&- 9>&-
+	else
+		timeout_cmd -s KILL "$WAIT" "$1" -t -d "$DATA" -f "$2" 8>&- 9>&-
+	fi
+}
 
 settings() {
 	for file in "$DATA" "$CTL" "$RUN" "$BIN"; do
@@ -110,12 +122,30 @@ read_release_record() {
 		[ "$(printf '%s\n' "$release_sha256" | wc -l)" -eq 1 ]
 }
 
+select_core_archive() {
+	read_release_record || return 1
+	CORE_ARCHIVE=$RELEASES/meow-core-$release_sha256.tar.gz
+	[ -f "$CORE_ARCHIVE" ] || CORE_ARCHIVE=$LEGACY_ARCHIVE
+}
+
+prune_core_archives() {
+	local current=$1 archive name
+	for archive in "$LEGACY_ARCHIVE" "$RELEASES"/meow-core-*.tar.gz; do
+		[ -f "$archive" ] && [ "$archive" != "$current" ] || continue
+		name=${archive##*/}
+		if [ "$archive" = "$LEGACY_ARCHIVE" ] || printf '%s\n' "$name" | grep -Eq '^meow-core-[0-9a-f]{64}\.tar\.gz$'; then
+			rm -f "$archive" || say "could not remove old core archive: $archive" >&2
+		fi
+	done
+}
+
 ensure_binary() {
 	[ ! -x "$BIN" ] || return 0
 	[ -z "${MEOW_BIN:-}" ] || die "binary unavailable: $BIN"
-	[ -s "$CORE_ARCHIVE" ] || die "missing $CORE_ARCHIVE; run install"
 	local member staged actual reported
-	read_release_record || die "invalid release record: $CORE_RELEASE"
+	[ -s "$CORE_RELEASE" ] || die 'missing saved core release; run install'
+	select_core_archive || die "invalid release record: $CORE_RELEASE"
+	[ -s "$CORE_ARCHIVE" ] || die "missing saved core archive: $CORE_ARCHIVE; run update"
 	actual=$(archive_sha256 "$CORE_ARCHIVE") || die "cannot checksum $CORE_ARCHIVE"
 	[ "$actual" = "$release_sha256" ] || die "SHA-256 mismatch for $CORE_ARCHIVE"
 	member=$(tar -tzf "$CORE_ARCHIVE" | grep -E '^meow-v[0-9]+\.[0-9]+\.[0-9]+-[a-z0-9_-]+/meow$') ||
@@ -163,10 +193,14 @@ latest_core_tag() {
 }
 
 install_binary() {
-	local action=$1 tag=$2 arch target asset url reported checksum member
+	local action=$1 tag=$2 arch target asset url reported checksum member archive abandoned
 	[ -z "${MEOW_BIN:-}" ] || die 'install and update manage the release archive; unset MEOW_BIN first'
-	if [ "$action" = install ] && [ -s "$CORE_ARCHIVE" ]; then
+	for abandoned in "$RELEASES"/.meow-install.??????; do
+		[ ! -d "$abandoned" ] || rm -rf "$abandoned" || die "cannot clear stale core staging: $abandoned"
+	done
+	if [ "$action" = install ] && [ -s "$CORE_RELEASE" ]; then
 		ensure_binary
+		if select_core_archive && [ -s "$CORE_ARCHIVE" ]; then prune_core_archives "$CORE_ARCHIVE"; fi
 		reported=$("$BIN" --version) || die "cannot run $BIN; use update to replace it"
 		say "$reported is already installed; use update to replace it"
 		return 0
@@ -194,10 +228,11 @@ install_binary() {
 	url=$APP_RELEASES/download/core-$tag/$asset
 	download "$url.sha256" "$download_staging/checksum" || die "cannot download the checksum for $asset"
 	read_archive_checksum "$download_staging/checksum" "$asset"
-	if [ -s "$CORE_ARCHIVE" ] && read_release_record && [ "$release_tag" = "$tag" ] &&
+	if select_core_archive && [ -s "$CORE_ARCHIVE" ] && [ "$release_tag" = "$tag" ] &&
 		grep -Fxq "source=$REPO" "$CORE_RELEASE" &&
 		[ "$release_sha256" = "$checksum" ] && [ "$(archive_sha256 "$CORE_ARCHIVE")" = "$checksum" ]; then
 		ensure_binary
+		prune_core_archives "$CORE_ARCHIVE"
 		say "core-$tag is already installed"
 		return 0
 	fi
@@ -210,17 +245,23 @@ install_binary() {
 	reported=$("$download_staging/meow" --version) || die 'downloaded binary cannot run on this router'
 	case $reported in "meow ${tag#v}"|"meow $tag") ;; *) die "downloaded binary reports unexpected version: $reported" ;; esac
 	if alive; then
-		"$download_staging/meow" -t -d "$DATA" -f "$ACTIVE" || die 'new binary could not validate the active YAML'
+		test_core_config "$download_staging/meow" "$ACTIVE" || die 'new binary could not validate the active YAML'
 	fi
+	if boot_enabled && [ -s "$RECOVERY_CONFIG" ] && { ! alive || ! cmp -s "$ACTIVE" "$RECOVERY_CONFIG"; }; then
+		test_core_config "$download_staging/meow" "$RECOVERY_CONFIG" || die 'new binary could not validate the boot recovery config'
+	fi
+	archive=$RELEASES/meow-core-$checksum.tar.gz
 	cp "$download_staging/$asset" "$install_staging/release.tar.gz" || die "cannot stage the archive in $RELEASES"
 	printf 'version=%s\nsha256=%s\nsource=%s\n' "$tag" "$checksum" "$REPO" > "$install_staging/current.release" ||
 		die 'cannot stage the release record'
 	[ "$interrupted" = 0 ] || die 'core installation interrupted'
 	rm -f "$BIN" || die 'cannot invalidate the cached runtime binary'
-	mv -f "$install_staging/release.tar.gz" "$CORE_ARCHIVE" || die "cannot install $CORE_ARCHIVE"
-	mv -f "$install_staging/current.release" "$CORE_RELEASE" || die 'cannot record the release; rerun update'
+	# The archive is complete before the record switches to it in one rename.
+	mv -f "$install_staging/release.tar.gz" "$archive" || die "cannot stage $archive"
+	mv -f "$install_staging/current.release" "$CORE_RELEASE" || die 'cannot activate the staged core release'
+	prune_core_archives "$archive"
 	mv -f "$download_staging/meow" "$BIN" || die 'release saved; rerun check to unpack its binary'
-	say "installed $reported from $CORE_ARCHIVE"
+	say "installed $reported from $archive"
 	if alive; then say 'running process stays on its current binary; use restart to apply the update'; fi
 }
 
@@ -322,16 +363,11 @@ render_mode() {
 }
 
 default_mode() {
-	local saved file
+	local file
 	for file in "$SESSION_HEADER" "$RECOVERY_CONFIG"; do
 		if read_config_header "$file"; then printf '%s\n' "$mode"; return 0; fi
 	done
-	if [ -f "$MODE_FILE" ]; then
-		read -r saved < "$MODE_FILE" || die "cannot read $MODE_FILE"
-		case $saved in redir|tproxy|tun) printf '%s\n' "$saved" ;; *) die "invalid mode in $MODE_FILE" ;; esac
-	else
-		printf '%s\n' tproxy
-	fi
+	printf '%s\n' tproxy
 }
 
 read_config_header() {
@@ -355,6 +391,12 @@ read_config_header() {
 	fi
 }
 
+read_session_header() {
+	local header
+	read_config_header "$SESSION_HEADER" &&
+		{ IFS= read -r header && IFS= read -r LAN && [ -n "$LAN" ]; } < "$SESSION_HEADER"
+}
+
 validate_config() {
 	local yaml=$1 tool
 	read_config_header "$yaml" || die "invalid or missing config header: $yaml"
@@ -368,7 +410,7 @@ validate_config() {
 	if [ "$mode" = tproxy ]; then
 		ipt -t mangle -j TPROXY -h 2>&1 | grep -q -- '--on-port' || die 'iptables lacks the TPROXY target extension'
 	fi
-	"$BIN" -t -d "$DATA" -f "$yaml" || die "config test failed: $yaml"
+	test_core_config "$BIN" "$yaml" || die "config test failed or timed out: $yaml"
 	if [ "$mode" = tproxy ]; then check_tproxy_kernel; fi
 }
 
@@ -396,7 +438,10 @@ cleanup_lock() {
 		"${app_download:-}" "${app_staging:-}" "${boot_staging:-}"; do
 		[ -z "$path" ] || rm -rf "$path"
 	done
-	rmdir "$RUN/lock"
+}
+
+flock_cmd() {
+	if command -v flock >/dev/null 2>&1; then flock "$@"; else busybox flock "$@"; fi
 }
 
 lock() {
@@ -406,10 +451,17 @@ lock() {
 	fi
 	[ ! -L "$RUN" ] && mkdir -p "$RUN" && [ "$(stat -c '%u:%a' "$RUN")" = 0:700 ] ||
 		die "runtime directory must be owned by root and mode 0700: $RUN"
-	mkdir "$RUN/lock" 2>/dev/null || die "launcher locked: $RUN/lock"
+	exec 9>> "$RUN/command.lock" || die 'cannot open the meowctl command lock'
+	flock_cmd -n 9 || die 'cannot lock meowctl; check for another command or missing flock support'
 	trap cleanup_lock EXIT
 	trap 'interrupted=1' HUP INT TERM
 }
+
+# Crash cleanup can run while the command lock is held by a download or config test.
+with_session_lock() {
+	flock_cmd -w 30 8 || { say 'cannot lock gateway state' >&2; return 1; }
+	"$@"
+} 8>> "$RUN/session.lock"
 
 boot_registered() {
 	[ "$(uci -q get "$BOOT_INCLUDE" 2>/dev/null)" = include ] &&
@@ -569,10 +621,10 @@ uninstall_app() {
 	[ "$interrupted" = 0 ] || die 'uninstall interrupted'
 	if [ -e "$BOOT_SCRIPT" ] || boot_registered; then boot_disable; fi
 	if [ "$purge" = --purge ]; then
-		rm -rf "$CONFIG" "$MODE_FILE" "$RECOVERY_CONFIG" \
+		rm -rf "$CONFIG" "$RECOVERY_CONFIG" \
 			"$DATA/providers" "$DATA/ruleset" || die 'could not purge meow data'
 	fi
-	rm -rf "$RELEASES" "$CTL/templates" "$RUN/meow" "$RUN/meow.log" "$RUN/boot.log" "$RUN/boot.attempted" "$RENDERED" ||
+	rm -rf "$RELEASES" "$CTL/templates" "$RUN/meow" "$LOG" "$RUN/boot.log" "$RUN/boot.attempted" "$RENDERED" ||
 		die 'could not remove meow cache and runtime files'
 	if read_config_header "$ACTIVE"; then rm -f "$ACTIVE" || die 'could not remove generated config'; fi
 	rm -f "$LAUNCHER" || die 'could not remove meowctl'
@@ -666,7 +718,7 @@ terminate() {
 		while alive && [ "$n" -lt 15 ]; do sleep 1; n=$((n + 1)); done
 		if alive; then say "Meow pid $pid did not exit after TERM" >&2; return 1; fi
 	fi
-	rm -f "$PROCESS_STATE"
+	rm -f "$PROCESS_STATE" "$PROCESS_STATE.next"
 }
 
 ready() {
@@ -689,23 +741,33 @@ ready() {
 }
 
 change_rule() {
-	local verb=$1 table=$2 chain=$3 action=-I rc=0
+	local verb=$1 table=$2 chain=$3 rc=0 target rules
 	shift 3
-	if [ "$verb" = del ]; then
-		ipt -t "$table" -C "$chain" "$@" >/dev/null 2>&1 || rc=$?
-		case $rc in 0) action=-D ;; 1) ipt -t "$table" -S "$chain" >/dev/null; return ;; *) return "$rc" ;; esac
-	fi
-	ipt -t "$table" "$action" "$chain" "$@"
+	case $verb in
+		add) ipt -t "$table" -I "$chain" "$@"; return ;;
+		check) ipt -t "$table" -C "$chain" "$@"; return ;;
+	esac
+	ipt -t "$table" -C "$chain" "$@" >/dev/null 2>&1 || rc=$?
+	case $rc in
+		0) [ "$verb" = del ] && ipt -t "$table" -D "$chain" "$@" ;;
+		1) ipt -t "$table" -S "$chain" >/dev/null ;;
+		*)
+			# A firewall reload can remove the jump target along with its rule.
+			[ "$verb" = del ] && [ "$chain" = PREROUTING ] || return "$rc"
+			case $table in nat) target=$NAT ;; mangle) target=$MANGLE ;; *) return "$rc" ;; esac
+			rules=$(ipt -t "$table" -S) || return "$rc"
+			! printf '%s\n' "$rules" | grep -Fxq -- "-N $target" ;;
+	esac
 }
 
 change_chain() {
-	local verb=$1 table=$2 chain=$3
+	local verb=$1 table=$2 chain=$3 rules
 	if [ "$verb" = add ]; then
 		ipt -t "$table" -N "$chain"
-	elif ipt -t "$table" -S "$chain" >/dev/null 2>&1; then
-		ipt -t "$table" -F "$chain" && ipt -t "$table" -X "$chain"
 	else
-		ipt -t "$table" -S PREROUTING >/dev/null
+		rules=$(ipt -t "$table" -S) || return 1
+		printf '%s\n' "$rules" | grep -Fxq -- "-N $chain" || return 0
+		ipt -t "$table" -F "$chain" && ipt -t "$table" -X "$chain"
 	fi
 }
 
@@ -766,12 +828,14 @@ change_network_step() {
 }
 
 add_network_step() {
-	[ "$interrupted" = 0 ] && change_network_step add "$1" || return 1
-	if { printf '%s\n' "$1" && cat "$JOURNAL"; } > "$JOURNAL.next" && mv -f "$JOURNAL.next" "$JOURNAL"; then
-		return 0
-	fi
-	change_network_step del "$1" || say "could not roll back $1" >&2
-	return 1
+	[ "$interrupted" = 0 ] || return 1
+	case $1 in
+		*-prerouting-hook|*-forward)
+			change_network_step absent "$1" || { say "cannot reserve $1" >&2; return 1; } ;;
+	esac
+	# Record intent first, so stop can undo an interrupted operation.
+	{ printf '%s\n' "$1" && cat "$JOURNAL"; } > "$JOURNAL.next" &&
+		mv -f "$JOURNAL.next" "$JOURNAL" && [ "$interrupted" = 0 ] && change_network_step add "$1"
 }
 
 bypass() {
@@ -826,16 +890,28 @@ configure_firewall() {
 }
 
 stop_session() {
-	local item
+	with_session_lock stop_gateway
+}
+
+stop_gateway() {
+	local item failed=0
 	if [ -s "$JOURNAL" ]; then
-		read_config_header "$SESSION_HEADER" && read -r LAN < "$LAN_FILE" || return 1
+		read_session_header || return 1
 		while read -r item; do
-			change_network_step del "$item" || { say "could not remove $item" >&2; return 1; }
+			case $item in
+				*-prerouting-hook) ;; # Try both entry hooks even if one removal fails.
+				*) [ "$failed" = 0 ] || return 1 ;;
+			esac
+			if ! change_network_step del "$item"; then
+				say "could not remove $item" >&2
+				failed=1
+			fi
 		done < "$JOURNAL"
 	fi
 	# Keep the daemon available if a hook could not be removed.
+	[ "$failed" = 0 ] || return 1
 	terminate || return 1
-	rm -f "$SESSION_HEADER" "$LAN_FILE" "$JOURNAL" "$JOURNAL.next"
+	rm -f "$SESSION_HEADER" "$JOURNAL" "$JOURNAL.next"
 }
 
 copy_config() {
@@ -843,11 +919,6 @@ copy_config() {
 }
 
 save_recovery_config() {
-	local saved=''
-	if [ -r "$MODE_FILE" ]; then read -r saved < "$MODE_FILE" || saved=''; fi
-	if [ "$saved" != "$mode" ]; then
-		printf '%s\n' "$mode" > "$MODE_FILE.next" && mv -f "$MODE_FILE.next" "$MODE_FILE" || return 1
-	fi
 	cmp -s "$RECOVERY_CONFIG" "$ACTIVE" && return 0
 	copy_config "$ACTIVE" "$RECOVERY_CONFIG"
 }
@@ -869,29 +940,67 @@ check_active_path() {
 }
 
 start_session() {
-	local yaml=$1 child birth n=0
+	with_session_lock launch_session "$1" || die 'could not start the gateway'
+}
+
+core_exited() {
+	local child=$1 started=$2 result=$3 recorded_pid recorded_birth
+	[ -r "$PROCESS_STATE" ] && read -r recorded_pid recorded_birth < "$PROCESS_STATE" || return 0
+	[ "$recorded_pid" = "$child" ] && [ "$recorded_birth" = "$started" ] || return 0
+	say "meow exited (status $result); removing gateway rules"
+	stop_gateway
+}
+
+clean_up_after_core_exit() {
+	local attempt
+	for attempt in 1 2 3; do
+		with_session_lock core_exited "$@" && return 0
+		[ "$attempt" = 3 ] || sleep 1
+	done
+	say 'gateway cleanup incomplete; run stop' >&2
+}
+
+supervise_core() {
+	local child='' birth result=0
+	trap - EXIT
+	trap '' HUP
+	trap '[ -z "$child" ] || kill -TERM "$child" 2>/dev/null; exit 1' INT TERM
+	"$BIN" -d "$DATA" -f "$ACTIVE" 8>&- &
+	child=$!
+	if birth=$(process_birth "$child") && printf '%s %s\n' "$child" "$birth" > "$PROCESS_STATE.next" &&
+		mv -f "$PROCESS_STATE.next" "$PROCESS_STATE"; then
+		exec 8>&-
+		wait "$child" || result=$?
+		clean_up_after_core_exit "$child" "$birth" "$result"
+	else
+		kill -TERM "$child" 2>/dev/null || :
+	fi
+}
+
+launch_session() {
+	local yaml=$1 supervisor elapsed=0
 	require_stopped
 	check_active_path
 	read_config_header "$yaml" || die 'staged config is invalid'
 	check_start_conditions
 	mkdir -p "$DATA" || die "cannot create $DATA"
 	cmp -s "$yaml" "$ACTIVE" || copy_config "$yaml" "$ACTIVE" || die "cannot write $ACTIVE"
-	head -n 1 "$ACTIVE" > "$SESSION_HEADER" && printf '%s\n' "$LAN" > "$LAN_FILE" &&
-		: > "$JOURNAL" && : > "$RUN/meow.log" || die 'cannot prepare runtime files'
-	(trap '' HUP; exec "$BIN" -d "$DATA" -f "$ACTIVE") >> "$RUN/meow.log" 2>&1 </dev/null &
-	child=$!
-	if birth=$(process_birth "$child") && printf '%s %s\n' "$child" "$birth" > "$PROCESS_STATE"; then
-		while [ "$interrupted" = 0 ] && [ "$n" -lt "$WAIT" ] && alive && ! ready; do
-			sleep 1; n=$((n + 1))
-		done
-		if [ "$interrupted" = 0 ] && ready && configure_firewall && [ "$interrupted" = 0 ] && alive; then
-			if save_recovery_config; then say "$mode active on $LAN (pid $pid)"; return 0; fi
-		fi
-	else
-		kill -TERM "$child" 2>/dev/null || :
+	{ head -n 1 "$ACTIVE" && printf '%s\n' "$LAN"; } > "$SESSION_HEADER" &&
+		: > "$JOURNAL" && : > "$LOG.next" && mv -f "$LOG.next" "$LOG" || die 'cannot prepare runtime files'
+	supervise_core 9>&- >> "$LOG" 2>&1 </dev/null &
+	supervisor=$!
+	while [ "$interrupted" = 0 ] && [ "$elapsed" -lt "$WAIT" ] && ! ready; do
+		if [ -f "$PROCESS_STATE" ] && ! alive; then break; fi
+		process_birth "$supervisor" >/dev/null || break
+		sleep 1
+		elapsed=$((elapsed + 1))
+	done
+	if [ "$interrupted" = 0 ] && ready && configure_firewall && [ "$interrupted" = 0 ] && alive; then
+		if save_recovery_config; then say "$mode active on $LAN (pid $pid)"; return 0; fi
 	fi
-	stop_session || die 'startup failed and cleanup is incomplete; retry stop'
-	tail -n 20 "$RUN/meow.log" >&2
+	if [ ! -f "$PROCESS_STATE" ]; then kill -TERM "$supervisor" 2>/dev/null || :; fi
+	stop_gateway || die 'startup failed and cleanup is incomplete; retry stop'
+	tail -n 20 "$LOG" >&2
 	die 'startup failed; gateway rules removed'
 }
 
@@ -902,8 +1011,6 @@ prepare_mode_config() {
 	render_mode "$selected" "$candidate_config" || die "could not render $selected from config.yaml"
 	validate_config "$candidate_config"
 	[ "$interrupted" = 0 ] || die 'config preparation interrupted'
-	mkdir -p "$RENDERED" && copy_config "$candidate_config" "$RENDERED/$selected.yaml" ||
-		die "cannot save rendered $selected config"
 }
 
 start_mode() {
@@ -922,24 +1029,29 @@ run_boot() {
 	local elapsed=0
 	boot_enabled || return 0
 	lock
+	boot_enabled || return 0
 	[ ! -e "$RUN/boot.attempted" ] || return 0
 	exec >> "$RUN/boot.log" 2>&1
 	: > "$RUN/boot.attempted" || die 'cannot record the boot attempt'
 	if session_state_exists; then return 0; fi
+	[ -s "$RECOVERY_CONFIG" ] || die 'no recovery snapshot; start meow manually first'
 	while ! ip -4 addr show dev "$LAN" scope global 2>/dev/null | grep -q ' inet '; do
 		[ "$interrupted" = 0 ] || die 'boot startup interrupted'
 		[ "$elapsed" -lt "$WAIT" ] || die "timed out waiting for IPv4 on $LAN"
 		sleep 1
 		elapsed=$((elapsed + 1))
 	done
-	start_mode
+	validate_config "$RECOVERY_CONFIG"
+	[ "$interrupted" = 0 ] || die 'boot startup interrupted'
+	start_session "$RECOVERY_CONFIG"
 }
 
 restart_session() {
 	local selected=$1 old_lan='' new_lan=$LAN
 	check_active_path
 	if alive; then
-		read -r old_lan < "$LAN_FILE" || die 'cannot read the running LAN interface'
+		read_session_header || die 'cannot read the running session header'
+		old_lan=$LAN
 		if [ -z "${MEOW_LAN_IF:-}" ]; then new_lan=$old_lan; fi
 	fi
 	LAN=$new_lan
@@ -964,8 +1076,6 @@ restart_session() {
 		if (
 			trap - EXIT
 			trap 'interrupted=1' HUP INT TERM
-			cmp -s "$config_staging/running.yaml" "$ACTIVE" ||
-				copy_config "$config_staging/running.yaml" "$ACTIVE" || die "cannot restore $ACTIVE"
 			validate_config "$config_staging/running.yaml"
 			start_session "$config_staging/running.yaml"
 		); then
@@ -989,14 +1099,14 @@ recover_session() {
 
 status() {
 	alive || { say 'stopped or process exited'; [ ! -s "$JOURNAL" ] || say 'gateway state remains; run stop'; return 1; }
-	read_config_header "$SESSION_HEADER" && read -r LAN < "$LAN_FILE" || die 'missing active configuration or interface state'
-	if ready && ipt -t nat -C PREROUTING -i "$LAN" -j "$NAT" &&
-		{ [ "$mode" = redir ] || { route_present && ipt -t mangle -C PREROUTING -i "$LAN" -j "$MANGLE"; }; }; then
-		say "$mode active on $LAN (pid $pid)"
-	else
-		say "$mode process running, but a listener, firewall hook, or route is missing"
-		return 1
+	read_session_header || die 'missing active configuration or interface state'
+	ready || die 'meow is running but a listener or TUN interface is missing'
+	change_network_step check nat-prerouting-hook || die 'meow is running but the NAT hook is missing'
+	if [ "$mode" != redir ]; then
+		change_network_step check mangle-prerouting-hook || die 'meow is running but the capture hook is missing'
+		route_present || die 'meow is running but the capture route is missing'
 	fi
+	say "$mode active on $LAN (pid $pid)"
 }
 
 show_help() {
@@ -1026,7 +1136,7 @@ Routing modes
   To switch modes, run meowctl stop, then meowctl start <mode>.
 
 Startup at reboot
-  boot enable       Start meow automatically in the saved mode at reboot.
+  boot enable       Start meow from the recovery snapshot at reboot.
   boot disable      Disable automatic startup.
   boot status       Report whether automatic startup is enabled.
 
@@ -1036,7 +1146,7 @@ Install and update
   self-update [tag]     Update meowctl and its templates.
   version               Show the meowctl version.
   uninstall [--purge]   Remove meowctl. Use --purge to also remove the saved
-                        config, recovery snapshot, mode, and provider caches.
+                        config, recovery snapshot, and provider caches.
 
 Paths
   Editable config   $CONFIG
@@ -1086,7 +1196,7 @@ case $1 in
 	--check-update)
 		[ "$#" -eq 3 ] || die 'invalid candidate validation invocation'
 		render_mode "$2" "$3" && read_config_header "$3" || die 'cannot render the candidate config'
-		if [ -x "$BIN" ]; then "$BIN" -t -d "$DATA" -f "$3"; fi
+		if [ -x "$BIN" ]; then test_core_config "$BIN" "$3"; fi
 		;;
 	check)
 		lock
@@ -1096,6 +1206,8 @@ case $1 in
 			*) die 'choose redir, tproxy, or tun' ;;
 		esac
 		prepare_mode_config "$requested"
+		mkdir -p "$RENDERED" && copy_config "$candidate_config" "$RENDERED/$requested.yaml" ||
+			die "cannot save rendered $requested config"
 		say "$mode config valid: $RENDERED/$requested.yaml"
 		;;
 	start) lock; start_mode "${2:-}" ;;
@@ -1119,6 +1231,6 @@ case $1 in
 		;;
 	stop) lock; stop_session || die 'cleanup incomplete; retry stop'; say 'stopped' ;;
 	status) status ;;
-	logs) if [ "${2:-}" = -f ]; then tail -f "$RUN/meow.log"; else tail -n 100 "$RUN/meow.log"; fi ;;
+	logs) if [ "${2:-}" = -f ]; then tail -f "$LOG"; else tail -n 100 "$LOG"; fi ;;
 	*) die 'unknown command; run meowctl help' ;;
 esac

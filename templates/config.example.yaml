@@ -1,5 +1,5 @@
 mode: rule
-log-level: info
+log-level: warning
 ipv6: false
 unified-delay: true
 
