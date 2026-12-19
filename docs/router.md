@@ -66,21 +66,21 @@ When upgrading from a version that writes `/tmp/meowctl/lan.interface`, run `./m
 
 ### Binary updates
 
-`install [tag]` reuses the saved core archive if one exists. For a fresh install, it selects the latest custom core or the given tag. Use `update [tag]` to change the installed core or fetch a same-version rebuild. `v0.31.3` and `core-v0.31.3` both select the `core-v0.31.3` release in `steveqx/meowctl`. The repository publishes static musl binaries for `aarch64` and `armv7l`. `meowctl` verifies the published SHA-256 and stages the archive under that checksum in `/data/meowctl/releases/`. It switches `current.release` only after the new archive is in place, then removes superseded archives. After reboot it can unpack the selected archive into `/tmp/meowctl` without downloading again.
+`install [tag]` reuses the saved core archive if one exists. For a fresh install, it selects the latest custom core or the given tag. Use `update [tag]` to change the installed core or fetch a same-version rebuild. `v0.32.0` and `core-v0.32.0` both select the `core-v0.32.0` release in `steveqx/meowctl`. The repository publishes static musl binaries for `aarch64` and `armv7l`. `meowctl` verifies the published SHA-256 and stages the archive under that checksum in `/data/meowctl/releases/`. It switches `current.release` only after the new archive is in place, then removes superseded archives. After reboot it can unpack the selected archive into `/tmp/meowctl` without downloading again.
 
 An update needs space for both archives during replacement. If meow is running, the new binary validates the active config and takes effect on the next `restart`. The meowctl runtime uses `flock` to release command and session locks automatically on process exit. Config tests use `timeout`, including the BusyBox applet when it is available. Downloads require `curl` or an HTTPS-capable `wget`, `tar`, and `sha256sum` or `openssl`. `MEOW_BIN` selects a custom executable. `MEOWCTL_DIR`, `MEOW_DIR`, and `MEOW_RUN_DIR` override the meowctl installation, core data, and runtime directories. Use the same directories across invocations.
 
 Set `RELEASE_PROXY` to a trusted HTTPS mirror prefix ending in `/`. It applies to meowctl and core downloads, including release lookups. An empty value uses GitHub directly.
 
 ```sh
-RELEASE_PROXY=https://v4.gh-proxy.org/ ./meowctl update v0.31.3
+RELEASE_PROXY=https://v4.gh-proxy.org/ ./meowctl update v0.32.0
 ```
 
 ## Config and LAN capture
 
 Edit `/data/meowctl/config.yaml` and keep its three template markers. `# @gateway-dns@` supplies `enable: true` and the DNS listener. All three modes use `DNS_PORT=18153` from `meowctl` for both the listener and the firewall redirect. The `meowctl-template-v1` headers in `templates/` carry the mode’s proxy port and, for TUN, the device and IPv4 address. The rendered `meowctl-v1` header records the effective DNS port and outbound mark as well.
 
-The example uses `gfw.mrs` for both selective fake-IP DNS and the `PROXY` route. The explicit `fake-ip` action overrides `fake-ip-filter: ['+.*']` for IPv4 queries matching that provider. Other domains get normal DNS answers. The sniffer can classify connections that arrive with a real IP when it can read the hostname.
+The example uses `gfw.mrs` for both selective fake-IP DNS and the `PROXY` route. The `fake-ip-filter` whitelist imports `rule-set:gfw` so matching IPv4 DNS queries get fake IPs and other domains get ordinary DNS answers. Rule-set imports in `fake-ip-filter` require meow-rs v0.32.0 or later. The sniffer can classify connections that arrive with a real IP when it can read the hostname.
 
 The custom core supports `tls://` for DoT and `https://` for DoH over HTTP/1.1 in `dns.nameserver`.
 

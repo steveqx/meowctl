@@ -26,16 +26,10 @@ sniffer:
 dns:
   # @gateway-dns@
   enhanced-mode: fake-ip
-  fake-ip-filter-mode: blacklist
-  fake-ip-filter: ['+.*']
+  fake-ip-filter-mode: whitelist
+  fake-ip-filter: ['rule-set:gfw']
   nameserver:
     - 223.5.5.5
-  proxy-server-nameserver: [223.5.5.5]
-  response-rules:
-    - match: 'rule-set:gfw'
-      action: fake-ip
-    - match: '*'
-      action: forward
 
 proxy-providers:
   subscription:
