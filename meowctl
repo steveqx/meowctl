@@ -997,7 +997,11 @@ launch_session() {
 	cmp -s "$yaml" "$ACTIVE" || copy_config "$yaml" "$ACTIVE" || die "cannot write $ACTIVE"
 	{ head -n 1 "$ACTIVE" && printf '%s\n' "$LAN"; } > "$SESSION_HEADER" &&
 		: > "$JOURNAL" && : > "$LOG.next" && mv -f "$LOG.next" "$LOG" || die 'cannot prepare runtime files'
-	supervise_core 9>&- >> "$LOG" 2>&1 </dev/null &
+	(
+		# Permanent redirections keep dash from saving the caller's pipes and lock.
+		exec 9>&- >> "$LOG" 2>&1 </dev/null
+		supervise_core
+	) &
 	supervisor=$!
 	while [ "$interrupted" = 0 ] && [ "$elapsed" -lt "$WAIT" ] && ! ready; do
 		if [ -f "$PROCESS_STATE" ] && ! alive; then break; fi
