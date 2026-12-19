@@ -28,8 +28,6 @@ cd /data/meowctl
 - `logs` prints the current log. Use `logs -f` to follow it. A new start replaces the log.
 - `recover --check` validates `/data/meowctl/recovery.yaml`. If meow is down, `recover` removes any remaining session rules and starts from that snapshot. The snapshot survives reboot and is refreshed after a successful start when its contents change.
 
-Bootstrap adds the `meowctl` alias to `/etc/profile` for new login shells. On Xiaomi firmware that resets `/etc/profile` at reboot, use `/data/meowctl/meowctl` after reboot.
-
 ### Startup at reboot
 
 On Xiaomi firmware with iptables-based OpenWrt, use the installation at `/data/meowctl/meowctl` with the default core and runtime directories. Disable ShellCrash autostart through its own menu if it uses the same LAN bridge.
@@ -62,7 +60,7 @@ Stop meow with the installed `meowctl` before upgrading from a version that uses
 
 `./meowctl self-update [tag]` downloads a stable meowctl release, verifies its checksum, and renders the existing config with the candidate version. If the core executable is available, it also runs a config test before installing the update. `./meowctl version` prints the installed meowctl tag. Run `./meowctl restart` to apply the new version and templates to a running gateway.
 
-`./meowctl uninstall` stops the gateway, cleans up its rules, and removes the `meowctl` script, shell shortcut, templates, core cache, generated config, and session runtime files. `./meowctl uninstall --purge` also removes the editable config, saved mode, recovery snapshot, and the standard provider caches.
+`./meowctl uninstall` stops the gateway, cleans up its rules, and removes the `meowctl` script, templates, core cache, generated config, and session runtime files. `./meowctl uninstall --purge` also removes the editable config, saved mode, recovery snapshot, and the standard provider caches.
 
 ### Binary updates
 

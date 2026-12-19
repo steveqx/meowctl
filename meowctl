@@ -14,8 +14,6 @@ CORE_RELEASE=$RELEASES/current.release
 LAUNCHER=$CTL/meowctl
 BOOT_SCRIPT=$CTL/boot.sh
 BOOT_INCLUDE=firewall.meowctl
-SHELL_PROFILE=/etc/profile
-SHELL_ALIAS="alias meowctl='$LAUNCHER' # meowctl"
 REPO=steveqx/meowctl
 APP_RELEASES=https://github.com/$REPO/releases
 case $0 in */*) APP=${0%/*} ;; *) APP=. ;; esac
@@ -424,33 +422,6 @@ boot_enabled() {
 		[ "$(uci -q get "$BOOT_INCLUDE.enabled")" = 1 ]
 }
 
-update_shell_alias() {
-	local action=$1 staged
-	# The global shortcut belongs to the default installation.
-	[ "$CTL" = /data/meowctl ] || return 0
-	case $action in
-		add) ;;
-		remove) [ -e "$SHELL_PROFILE" ] || return 0 ;;
-	esac
-	[ -f "$SHELL_PROFILE" ] && [ ! -L "$SHELL_PROFILE" ] || return 1
-	# Recognize the alias from earlier boot setup during uninstall as well.
-	if grep -Fxq -e "$SHELL_ALIAS" -e "$SHELL_ALIAS boot" "$SHELL_PROFILE"; then
-		[ "$action" = remove ] || return 0
-	else
-		[ "$?" -eq 1 ] || return 1
-		[ "$action" = add ] || return 0
-	fi
-	staged=$(mktemp "$SHELL_PROFILE.meowctl.XXXXXX") || return 1
-	if cp -p "$SHELL_PROFILE" "$staged" && awk -v line="$SHELL_ALIAS" -v action="$action" '
-		$0 != line && $0 != line " boot" { print }
-		END { if (action == "add") print line }
-	' "$SHELL_PROFILE" > "$staged" && mv -f "$staged" "$SHELL_PROFILE"; then
-		return 0
-	fi
-	rm -f "$staged"
-	return 1
-}
-
 check_boot_config() {
 	local pending
 	command -v uci >/dev/null 2>&1 || die 'boot setup requires OpenWrt UCI'
@@ -554,7 +525,6 @@ bootstrap_app() {
 	fi
 	[ -f "$CONFIG" ] || die "$CONFIG must be a regular file"
 	activate_app
-	update_shell_alias add || say "could not add the shell shortcut to $SHELL_PROFILE" >&2
 	say "installed meowctl $tag at $LAUNCHER"
 	say "run $LAUNCHER install for the meow-rs core, then edit $CONFIG and check a mode"
 }
@@ -605,7 +575,6 @@ uninstall_app() {
 	rm -rf "$RELEASES" "$CTL/templates" "$RUN/meow" "$RUN/meow.log" "$RUN/boot.log" "$RUN/boot.attempted" "$RENDERED" ||
 		die 'could not remove meow cache and runtime files'
 	if read_config_header "$ACTIVE"; then rm -f "$ACTIVE" || die 'could not remove generated config'; fi
-	update_shell_alias remove || die "could not remove the shell shortcut from $SHELL_PROFILE"
 	rm -f "$LAUNCHER" || die 'could not remove meowctl'
 	say 'uninstalled meowctl'
 }

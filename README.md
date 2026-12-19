@@ -12,7 +12,7 @@ curl -fsSL https://github.com/steveqx/meowctl/releases/latest/download/install.s
 
 If the router has neither `curl` nor an HTTPS-capable `wget`, use the [local-file installation steps](docs/router.md#install-from-local-files).
 
-The installer verifies its release bundle, installs `/data/meowctl/meowctl` with its templates, and adds a `meowctl` shortcut for new login shells. Replace the provider URL placeholder in `/data/meowctl/config.yaml`, then install the core and check and start a supported mode. For an installation that uses `/data/meow` or `/tmp/meow`, see the [migration steps](docs/router.md#migrate-an-existing-installation).
+The installer verifies its release bundle and installs `/data/meowctl/meowctl` with its templates. Replace the provider URL placeholder in `/data/meowctl/config.yaml`, then install the core and check and start a supported mode. For an installation that uses `/data/meow` or `/tmp/meow`, see the [migration steps](docs/router.md#migrate-an-existing-installation).
 
 ```sh
 cd /data/meowctl
@@ -25,7 +25,7 @@ Use `tun` or `redir` if the router lacks TPROXY support. See [the router guide](
 
 ## Manage
 
-Run these commands from `/data/meowctl`.
+Run these commands from `/data/meowctl`, or call `/data/meowctl/meowctl` from any directory.
 
 | Command | Action |
 | --- | --- |
