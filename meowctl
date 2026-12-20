@@ -9,7 +9,6 @@ DATA=${MEOW_DIR:-$CTL/core}
 RUN=${MEOW_RUN_DIR:-/tmp/meowctl}
 BIN=${MEOW_BIN:-$RUN/meow}
 RELEASES=$CTL/releases
-LEGACY_ARCHIVE=$RELEASES/meow-current.tar.gz
 CORE_RELEASE=$RELEASES/current.release
 LAUNCHER=$CTL/meowctl
 BOOT_SCRIPT=$CTL/boot.sh
@@ -119,41 +118,44 @@ read_release_record() {
 	valid_tag "$release_tag" &&
 		printf '%s\n' "$release_sha256" | grep -Eq '^[0-9a-f]{64}$' &&
 		[ "$(printf '%s\n' "$release_tag" | wc -l)" -eq 1 ] &&
-		[ "$(printf '%s\n' "$release_sha256" | wc -l)" -eq 1 ]
-}
-
-select_core_archive() {
-	read_release_record || return 1
+		[ "$(printf '%s\n' "$release_sha256" | wc -l)" -eq 1 ] || return 1
 	CORE_ARCHIVE=$RELEASES/meow-core-$release_sha256.tar.gz
-	[ -f "$CORE_ARCHIVE" ] || CORE_ARCHIVE=$LEGACY_ARCHIVE
 }
 
 prune_core_archives() {
 	local current=$1 archive name
-	for archive in "$LEGACY_ARCHIVE" "$RELEASES"/meow-core-*.tar.gz; do
+	for archive in "$RELEASES"/meow-core-*.tar.gz; do
 		[ -f "$archive" ] && [ "$archive" != "$current" ] || continue
 		name=${archive##*/}
-		if [ "$archive" = "$LEGACY_ARCHIVE" ] || printf '%s\n' "$name" | grep -Eq '^meow-core-[0-9a-f]{64}\.tar\.gz$'; then
+		if printf '%s\n' "$name" | grep -Eq '^meow-core-[0-9a-f]{64}\.tar\.gz$'; then
 			rm -f "$archive" || say "could not remove old core archive: $archive" >&2
 		fi
 	done
 }
 
+extract_core_binary() {
+	local archive=$1 member=$2 destination=$3 tag=$4 reported
+	tar -xOzf "$archive" "$member" > "$destination" && chmod 755 "$destination" &&
+		reported=$("$destination" --version) || return 1
+	case $reported in
+		"meow ${tag#v}"|"meow $tag") printf '%s\n' "$reported" ;;
+		*) say "unexpected core version: $reported" >&2; return 1 ;;
+	esac
+}
+
 ensure_binary() {
 	[ ! -x "$BIN" ] || return 0
 	[ -z "${MEOW_BIN:-}" ] || die "binary unavailable: $BIN"
-	local member staged actual reported
+	local member staged actual
 	[ -s "$CORE_RELEASE" ] || die 'missing saved core release; run install'
-	select_core_archive || die "invalid release record: $CORE_RELEASE"
+	read_release_record || die "invalid release record: $CORE_RELEASE"
 	[ -s "$CORE_ARCHIVE" ] || die "missing saved core archive: $CORE_ARCHIVE; run update"
 	actual=$(archive_sha256 "$CORE_ARCHIVE") || die "cannot checksum $CORE_ARCHIVE"
 	[ "$actual" = "$release_sha256" ] || die "SHA-256 mismatch for $CORE_ARCHIVE"
 	member=$(tar -tzf "$CORE_ARCHIVE" | grep -E '^meow-v[0-9]+\.[0-9]+\.[0-9]+-[a-z0-9_-]+/meow$') ||
 		die "cannot locate meow in $CORE_ARCHIVE"
 	staged=$(mktemp "$RUN/.meow.XXXXXX") || die 'cannot stage runtime binary'
-	if ! tar -xOzf "$CORE_ARCHIVE" "$member" > "$staged" || ! chmod 755 "$staged" ||
-		! reported=$("$staged" --version) ||
-		{ [ "$reported" != "meow ${release_tag#v}" ] && [ "$reported" != "meow $release_tag" ]; } ||
+	if ! extract_core_binary "$CORE_ARCHIVE" "$member" "$staged" "$release_tag" >/dev/null ||
 		! mv -f "$staged" "$BIN"; then
 		rm -f "$staged"
 		die 'cannot unpack the runtime binary'
@@ -210,7 +212,7 @@ install_binary() {
 	done
 	if [ "$action" = install ] && [ -s "$CORE_RELEASE" ]; then
 		ensure_binary
-		if select_core_archive && [ -s "$CORE_ARCHIVE" ]; then prune_core_archives "$CORE_ARCHIVE"; fi
+		if read_release_record && [ -s "$CORE_ARCHIVE" ]; then prune_core_archives "$CORE_ARCHIVE"; fi
 		reported=$("$BIN" --version) || die "cannot run $BIN; use update to replace it"
 		say "$reported is already installed; use update to replace it"
 		return 0
@@ -238,7 +240,7 @@ install_binary() {
 	url=$APP_RELEASES/download/core-$tag/$asset
 	download "$url.sha256" "$download_staging/checksum" || die "cannot download the checksum for $asset"
 	read_archive_checksum "$download_staging/checksum" "$asset"
-	if select_core_archive && [ -s "$CORE_ARCHIVE" ] && [ "$release_tag" = "$tag" ] &&
+	if read_release_record && [ -s "$CORE_ARCHIVE" ] && [ "$release_tag" = "$tag" ] &&
 		grep -Fxq "source=$REPO" "$CORE_RELEASE" &&
 		[ "$release_sha256" = "$checksum" ] && [ "$(archive_sha256 "$CORE_ARCHIVE")" = "$checksum" ]; then
 		ensure_binary
@@ -250,10 +252,8 @@ install_binary() {
 	download "$url" "$download_staging/$asset" || die "cannot download $asset"
 	verify_archive "$download_staging/$asset" "$asset"
 	member=${asset%.tar.gz}/meow
-	tar -xOzf "$download_staging/$asset" "$member" > "$download_staging/meow" || die "cannot extract $member"
-	chmod 755 "$download_staging/meow" || die 'cannot set binary permissions'
-	reported=$("$download_staging/meow" --version) || die 'downloaded binary cannot run on this router'
-	case $reported in "meow ${tag#v}"|"meow $tag") ;; *) die "downloaded binary reports unexpected version: $reported" ;; esac
+	reported=$(extract_core_binary "$download_staging/$asset" "$member" "$download_staging/meow" "$tag") ||
+		die "cannot unpack a working core from $asset"
 	if alive; then
 		test_core_config "$download_staging/meow" "$ACTIVE" || die 'new binary could not validate the active YAML'
 	fi
@@ -456,9 +456,6 @@ flock_cmd() {
 
 lock() {
 	[ "$(id -u)" = 0 ] || die 'this command requires root'
-	if [ "$RUN" = /tmp/meowctl ] && { [ -s /tmp/meow/process.state ] || [ -s /tmp/meow/network.journal ]; }; then
-		die 'session state found in /tmp/meow; stop it with the previous launcher before switching runtime directories'
-	fi
 	[ ! -L "$RUN" ] && mkdir -p "$RUN" && [ "$(stat -c '%u:%a' "$RUN")" = 0:700 ] ||
 		die "runtime directory must be owned by root and mode 0700: $RUN"
 	exec 9>> "$RUN/command.lock" || die 'cannot open the meowctl command lock'
@@ -572,12 +569,6 @@ bootstrap_app() {
 	lock
 	if [ -e "$LAUNCHER" ] || [ -L "$LAUNCHER" ]; then
 		die "$LAUNCHER already exists; use self-update for an installed release"
-	fi
-	if [ -e "$DATA/meowctl" ] || [ -L "$DATA/meowctl" ]; then
-		die "legacy launcher found at $DATA/meowctl; follow the migration steps in the router guide"
-	fi
-	if [ "$CTL" = /data/meowctl ] && { [ -e /data/meow/meowctl ] || [ -L /data/meow/meowctl ]; }; then
-		die 'legacy launcher found at /data/meow/meowctl; follow the migration steps in the router guide'
 	fi
 	check_active_path
 	stage_app "$bundle" "$tag"

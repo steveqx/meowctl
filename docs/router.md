@@ -49,18 +49,9 @@ If the router cannot reach the meowctl release, download `install.sh` and `meowc
 sh install.sh meowctl.tar.gz
 ```
 
-### Migrate an existing installation
-
-Stop meow with the installed `meowctl` before upgrading from a version that uses `/tmp/meow`. Create `/data/meowctl/core/` and move `providers/` and `ruleset/` from `/data/meow` if present. Update any absolute paths to those directories in your source config. If you use `/tmp/meow/ui`, update `external-ui` to `/tmp/meowctl/ui`.
-
-- If `meowctl` is already at `/data/meowctl/meowctl`, keep `/data/meowctl/config.yaml`, `recovery.yaml`, and `releases/` there and run `self-update`. The next start generates the new core config and unpacks the saved binary into `/tmp/meowctl`.
-- If `meowctl` is at `/data/meow/meowctl`, move the old editable `/data/meow/config.yaml` into `/data/meowctl/` along with `recovery.yaml` and `releases/` if present. Move the old `meowctl` script to a backup path, then use the new release’s bootstrap installer. Update any boot scripts to call `/data/meowctl/meowctl`.
-
 ### meowctl updates and uninstall
 
 `./meowctl self-update [tag]` downloads a stable meowctl release, verifies its checksum, and renders the existing config with the candidate version. If the core executable is available, it also runs a config test before installing the update. `./meowctl version` prints the installed meowctl tag. Run `./meowctl restart` to apply the new version and templates to a running gateway.
-
-When upgrading from a version that writes `/tmp/meowctl/lan.interface`, run `./meowctl stop` before `self-update`. After updating, run `./meowctl start` to use the mode saved in `recovery.yaml`.
 
 `./meowctl uninstall` stops the gateway, cleans up its rules, and removes the `meowctl` script, templates, core cache, generated config, and session runtime files. `./meowctl uninstall --purge` also removes the editable config, recovery snapshot, and the standard provider caches.
 

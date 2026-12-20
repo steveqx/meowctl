@@ -172,7 +172,6 @@ exec sleep 120
         first = self.make_release('v0.32.0')
         second = self.make_release('v0.32.1')
         self.cli('install', 'v0.32.0')
-        (self.release / f'meow-core-{first}.tar.gz').rename(self.release / 'meow-current.tar.gz')
         self.cli('update', 'v0.32.1', TEST_INTERRUPT_RELEASE='1', code=-signal.SIGKILL)
         self.assertIn(first, (self.release / 'current.release').read_text())
         self.assertIn('meow 0.32.0', self.cli('install').stdout)
