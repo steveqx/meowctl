@@ -1,5 +1,4 @@
 import hashlib
-import json
 import os
 from pathlib import Path
 import shutil
@@ -18,10 +17,8 @@ id() { printf '0\n'; }
 stat() { printf '0:700\n'; }
 uname() { printf 'armv7l\n'; }
 download() {
-	case $1 in
-		*'/releases?'*'&page='*) cp "$TEST_ROOT/assets/releases-${1##*=}.json" "$2" ;;
-		*) cp "$TEST_ROOT/assets/${1##*/}" "$2" ;;
-	esac
+	printf '%s\n' "$1" >> "$TEST_ROOT/downloads"
+	cp "$TEST_ROOT/assets/${1##*/}" "$2"
 }
 boot_enabled() { [ "${TEST_BOOT:-0}" = 1 ]; }
 check_start_conditions() { :; }
@@ -180,24 +177,30 @@ exec sleep 120
         (self.runtime / 'meow').unlink()
         self.assertIn('meow 0.32.1', self.cli('install').stdout)
 
-    def test_core_lookup_skips_pages_without_a_matching_release(self):
+    def test_core_install_and_update_use_the_meow_rs_index(self):
+        index = self.assets / 'latest.txt'
+        downloads = self.root / 'downloads'
+        for command, tag in [('install', 'v0.32.0'), ('update', 'v0.32.1')]:
+            with self.subTest(command=command):
+                checksum = self.make_release(tag)
+                index.write_text(f'{tag}\n')
+                downloads.write_text('')
+                self.assertIn(f'meow {tag[1:]}', self.cli(command).stdout)
+                asset = f'https://github.com/steveqx/meowctl/releases/download/core-{tag}/meow-{tag}-armv7-unknown-linux-musleabihf.tar.gz'
+                self.assertEqual(downloads.read_text().splitlines(), [
+                    'https://raw.githubusercontent.com/steveqx/meowctl/meow-rs-index/latest.txt',
+                    f'{asset}.sha256', asset,
+                ])
+                self.assertIn(checksum, (self.release / 'current.release').read_text())
+
+    def test_invalid_or_unavailable_core_index_allows_an_explicit_tag(self):
+        index = self.assets / 'latest.txt'
+        self.assertIn('try an explicit tag', self.cli('install', code=1).stderr)
+        index.write_text('v0.32.0\nv0.32.1\n')
+        self.assertIn('invalid tag in the meow-rs core index', self.cli('install', code=1).stderr)
+        self.assertFalse((self.release / 'current.release').exists())
         self.make_release('v0.32.1')
-        base = 'https://github.com/steveqx/meowctl/releases/download'
-        harness = [
-            [{'tag_name': 'v0.2.103', 'assets': [
-                {'browser_download_url': f'{base}/v0.2.103/meowctl.tar.gz'},
-            ]}],
-            [{'tag_name': 'core-v0.32.2', 'assets': [
-                {'browser_download_url': f'{base}/core-v0.32.2/meow-v0.32.2-armv7-unknown-linux-musleabihf.tar.gz'},
-            ]}],
-            [{'tag_name': 'core-v0.32.1', 'assets': [
-                {'browser_download_url': f'{base}/core-v0.32.1/meow-v0.32.1-armv7-unknown-linux-musleabihf.tar.gz{extension}'}
-                for extension in ('', '.sha256')
-            ]}],
-        ]
-        for page, releases in enumerate(harness, start=1):
-            (self.assets / f'releases-{page}.json').write_text(json.dumps(releases, indent=2))
-        self.assertIn('meow 0.32.1', self.cli('install').stdout)
+        self.assertIn('meow 0.32.1', self.cli('install', 'v0.32.1').stdout)
 
     def test_interrupted_rule_addition_can_be_stopped(self):
         self.cli('start', 'redir', MEOW_BIN=str(self.core), TEST_INTERRUPT_START='1', code=-signal.SIGKILL)

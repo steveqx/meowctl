@@ -28,7 +28,7 @@
 - **Dashboard download** lets the custom core fetch a configured ZIP, with Zashboard preconfigured in the example.
 - **Uninstall and purge** remove meowctl and its managed state, with `--purge` also removing the editable config, recovery snapshot, and standard provider caches.
 - **Automatic meowctl releases** test the packaged bundle and lifecycle before publishing a numbered build for each qualifying push to `main`.
-- **Automatic core builds** check upstream releases daily and validate ARM64 and ARMv7 binaries and all three rendered configs under QEMU before publishing.
+- **Automatic core builds** check upstream releases daily, validate both ARM builds under QEMU, and publish the latest version in `latest.txt`.
 
 ## Install
 
@@ -78,7 +78,9 @@ sh scripts/package-release.sh v0.2.42 /tmp/meowctl-v0.2.42
 
 ## ARM musl core builds
 
-GitHub Actions checks the latest stable `meow-rs` release daily at 02:18 China Standard Time (18:18 UTC). If its `core-vX.Y.Z` release is missing, the workflow builds the upstream tag for `aarch64-unknown-linux-musl` and `armv7-unknown-linux-musleabihf` and publishes both archives and SHA-256 files in a regular release. `meowctl update` finds the newest core with both files for the router’s architecture. GitHub’s **Latest** label is reserved for meowctl releases so the installer and `self-update` resolve to the latest stable meowctl version.
+GitHub Actions checks the latest stable `meow-rs` release daily at 02:18 China Standard Time (18:18 UTC). If its `core-vX.Y.Z` release is missing, the workflow builds the upstream tag for `aarch64-unknown-linux-musl` and `armv7-unknown-linux-musleabihf` and publishes both archives and SHA-256 files in a regular release.
+
+Once the upstream release has both published router builds, the core workflow records its version in `latest.txt` on the `meow-rs-index` branch. `meowctl update` and a fresh `meowctl install` read that file when you omit the tag. Run **Build ARM musl cores** without a tag to initialize the index from the existing core release or build the latest upstream release if needed. The meowctl installer and `self-update` use GitHub’s **Latest** release for meowctl builds.
 
 The custom core includes DoT, DoH over HTTP/1.1, and external dashboard auto-download. Before publishing, the workflow runs each binary under QEMU, checks its reported upstream version, and validates all three rendered routing modes with encrypted DNS configured.
 

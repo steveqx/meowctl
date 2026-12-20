@@ -222,3 +222,51 @@ jobs:
               --target "$GITHUB_SHA" --title "$title" --notes "$notes" \
               --latest=false
           fi
+
+  index:
+    needs: [check, publish]
+    if: ${{ !cancelled() && needs.check.result == 'success' && (needs.publish.result == 'success' || needs.publish.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Update the latest meow-rs index
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # A manual build of an older tag must not change which upstream release is selected.
+          tag=$(gh api repos/meow-rs/meow-rs/releases/latest --jq '.tag_name')
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Unexpected upstream release tag: $tag" >&2
+            exit 1
+          fi
+          assets=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"core-$tag\" and .draft == false and .prerelease == false) | .assets[] | select(.state == \"uploaded\" and .size > 0) | .name")
+          for target in aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf; do
+            archive="meow-$tag-$target.tar.gz"
+            if ! grep -Fxq "$archive" <<< "$assets" || ! grep -Fxq "$archive.sha256" <<< "$assets"; then
+              echo "Leaving the index unchanged until core-$tag has both verified builds."
+              exit 0
+            fi
+          done
+
+          branch=meow-rs-index
+          git init -q --initial-branch="$branch" "$RUNNER_TEMP/meow-rs-index"
+          cd "$RUNNER_TEMP/meow-rs-index"
+          gh auth setup-git --hostname github.com
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
+            git fetch --depth=1 origin "$branch"
+            git switch -q -C "$branch" FETCH_HEAD
+          else
+            result=$?
+            if [[ "$result" != 2 ]]; then exit "$result"; fi
+          fi
+
+          printf '%s\n' "$tag" > latest.txt
+          git add -- latest.txt
+          if git diff --cached --quiet; then exit 0; fi
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "Index meow-rs $tag"
+          git push origin "HEAD:refs/heads/$branch"

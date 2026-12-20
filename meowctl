@@ -15,6 +15,7 @@ BOOT_SCRIPT=$CTL/boot.sh
 BOOT_INCLUDE=firewall.meowctl
 REPO=steveqx/meowctl
 APP_RELEASES=https://github.com/$REPO/releases
+CORE_INDEX_URL=https://raw.githubusercontent.com/$REPO/meow-rs-index/latest.txt
 case $0 in */*) APP=${0%/*} ;; *) APP=. ;; esac
 CONFIG=$CTL/config.yaml
 RECOVERY_CONFIG=$CTL/recovery.yaml
@@ -162,48 +163,6 @@ ensure_binary() {
 	fi
 }
 
-core_tag_on_page() {
-	local target=$1 index_file=$2
-	# Match only asset URLs for this repository, core tag, and architecture.
-	awk -F '"' -v prefix="$APP_RELEASES/download/core-" -v target="$target" '
-		$2 == "browser_download_url" && index($4, prefix) == 1 {
-			if (split(substr($4, length(prefix) + 1), parts, "/") != 2) next
-			tag = parts[1]
-			if (tag !~ /^v[0-9]+\.[0-9]+\.[0-9]+$/) next
-			asset = "meow-" tag "-" target ".tar.gz"
-			if (parts[2] == asset) archives[tag] = 1
-			if (parts[2] == asset ".sha256") checksums[tag] = 1
-		}
-		END {
-			for (tag in archives) {
-				if (!(tag in checksums)) continue
-				split(substr(tag, 2), version, ".")
-				major = version[1] + 0; minor = version[2] + 0; patch = version[3] + 0
-				if (!latest || major > best_major ||
-				    (major == best_major && minor > best_minor) ||
-				    (major == best_major && minor == best_minor && patch > best_patch)) {
-					latest = tag
-					best_major = major; best_minor = minor; best_patch = patch
-				}
-			}
-			if (!latest) exit 1
-			print latest
-		}
-	' "$index_file"
-}
-
-latest_core_tag() {
-	local target=$1 index_file=$2 page=1
-	while :; do
-		download "https://api.github.com/repos/$REPO/releases?per_page=100&page=$page" "$index_file" ||
-			die 'cannot list custom core releases; supply a version tag to skip the API lookup'
-		if core_tag_on_page "$target" "$index_file"; then return 0; fi
-		grep -Eq '^[[:space:]]*"tag_name":' "$index_file" || break
-		page=$((page + 1))
-	done
-	die "no published custom core with a checksum for $target"
-}
-
 install_binary() {
 	local action=$1 tag=$2 arch target asset url reported checksum member archive abandoned
 	[ -z "${MEOW_BIN:-}" ] || die 'install and update manage the release archive; unset MEOW_BIN first'
@@ -231,11 +190,14 @@ install_binary() {
 	install_staging=$(mktemp -d "$RELEASES/.meow-install.XXXXXX") || die "cannot stage an archive in $RELEASES"
 	download_staging=$(mktemp -d "$RUN/.download.XXXXXX") || die 'cannot stage a release download'
 	if [ -z "$tag" ]; then
-		tag=$(latest_core_tag "$target" "$download_staging/releases.json") || exit 1
+		download "$CORE_INDEX_URL" "$download_staging/latest.txt" ||
+			die 'cannot download the meow-rs core index; try an explicit tag'
+		tag=$(cat "$download_staging/latest.txt") || die 'cannot read the meow-rs core index'
+		valid_tag "$tag" || die 'invalid tag in the meow-rs core index'
 	else
 		tag=${tag#core-}
+		valid_tag "$tag" || die "expected a core release tag such as v0.32.0, got: $tag"
 	fi
-	valid_tag "$tag" || die "expected a core release tag such as v0.31.3, got: $tag"
 	asset=meow-$tag-$target.tar.gz
 	url=$APP_RELEASES/download/core-$tag/$asset
 	download "$url.sha256" "$download_staging/checksum" || die "cannot download the checksum for $asset"
