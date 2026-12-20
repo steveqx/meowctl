@@ -35,7 +35,16 @@
 Run as root on the router:
 
 ```sh
-curl -fsSL https://github.com/steveqx/meowctl/releases/latest/download/install.sh | sh
+(
+  installer=$(mktemp /tmp/meowctl-bootstrap.XXXXXX) || exit 1
+  trap 'rm -f "$installer"' EXIT
+  url=https://github.com/steveqx/meowctl/releases/latest/download/install.sh
+  mirror=${RELEASE_PROXY-https://v4.gh-proxy.org/}
+  if [ -z "$mirror" ] || ! curl -fsSL -o "$installer" "$mirror$url"; then
+    curl -fsSL -o "$installer" "$url" || exit 1
+  fi
+  sh "$installer"
+)
 ```
 
 If the router has neither `curl` nor an HTTPS-capable `wget`, use the [local-file installation steps](docs/router.md#install-from-local-files).

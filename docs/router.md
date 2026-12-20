@@ -61,10 +61,10 @@ sh install.sh meowctl.tar.gz
 
 An update needs space for both archives during replacement. If meow is running, the new binary validates the active config and takes effect on the next `restart`. The meowctl runtime uses `flock` to release command and session locks automatically on process exit. Config tests use `timeout`, including the BusyBox applet when it is available. Downloads require `curl` or an HTTPS-capable `wget`, `tar`, and `sha256sum` or `openssl`. `MEOW_BIN` selects a custom executable. `MEOWCTL_DIR`, `MEOW_DIR`, and `MEOW_RUN_DIR` override the meowctl installation, core data, and runtime directories. Use the same directories across invocations.
 
-Set `RELEASE_PROXY` to a trusted HTTPS mirror prefix ending in `/`. It applies to meowctl and core downloads, including release lookups. An empty value uses GitHub directly.
+The installer and meowctl try `https://v4.gh-proxy.org/` first for release downloads and lookups. A failed mirror download is retried using the original GitHub URL. Set `RELEASE_PROXY` to a different trusted HTTPS mirror prefix ending in `/`, or set it to an empty value to use GitHub directly.
 
 ```sh
-RELEASE_PROXY=https://v4.gh-proxy.org/ ./meowctl update v0.32.0
+RELEASE_PROXY= ./meowctl update v0.32.0
 ```
 
 ## Config and LAN capture

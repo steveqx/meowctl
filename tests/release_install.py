@@ -52,14 +52,21 @@ class ReleaseInstall(unittest.TestCase):
             flock.chmod(0o755)
         self.tool(tools / 'curl', r'''
 set -eu
+mirror=
 while [ "$#" -gt 0 ]; do
     case $1 in
         -o) output=$2; shift ;;
+        https://v4.gh-proxy.org/https://github.com/steveqx/meowctl/releases/*)
+            mirror=mirror:; path=${1#*/releases/} ;;
         https://github.com/steveqx/meowctl/releases/*) path=${1#*/releases/} ;;
     esac
     shift
 done
-printf '%s\n' "$path" >> "$TEST_HTTP_LOG"
+printf '%s\n' "$mirror$path" >> "$TEST_HTTP_LOG"
+if [ -n "$mirror" ] && [ "${TEST_FAIL_MIRROR:-0}" = 1 ]; then
+    printf 'partial download' > "$output"
+    exit 18
+fi
 case $path in
     latest/download/release.txt) source=latest/release.txt ;;
     download/*) source=${path#download/} ;;
@@ -95,6 +102,24 @@ cp "$TEST_RELEASES/$source" "$output"
         self.assertEqual(self.config.read_bytes(), (PROJECT / 'templates/config.example.yaml').read_bytes())
         for template in (PROJECT / 'templates').iterdir():
             self.assertEqual((self.installation / 'templates' / template.name).read_bytes(), template.read_bytes())
+
+    def test_published_installer_uses_the_default_mirror(self):
+        del self.env['RELEASE_PROXY']
+        self.run_shell(self.latest / 'install.sh')
+        self.assertEqual(self.requests.read_text().splitlines(), [f'mirror:download/{self.version}/meowctl.tar.gz'])
+        self.assertEqual(self.run_shell(self.launcher, 'version').stdout.strip(), self.version)
+
+    def test_mirror_failure_falls_back_during_bootstrap_and_self_update(self):
+        del self.env['RELEASE_PROXY']
+        self.run_shell(self.previous / 'install.sh', TEST_FAIL_MIRROR='1')
+        bundle = 'download/v0.1.99/meowctl.tar.gz'
+        self.assertEqual(self.requests.read_text().splitlines(), [f'mirror:{bundle}', bundle])
+        self.requests.unlink()
+        self.run_shell(self.launcher, 'self-update', TEST_FAIL_MIRROR='1')
+        bundle = f'download/{self.version}/meowctl.tar.gz'
+        paths = ['latest/download/release.txt', f'{bundle}.sha256', bundle]
+        self.assertEqual(self.requests.read_text().splitlines(), [url for path in paths for url in (f'mirror:{path}', path)])
+        self.assertEqual(self.run_shell(self.launcher, 'version').stdout.strip(), self.version)
 
     def test_installed_bundle_renders_each_routing_mode(self):
         self.run_shell(self.latest / 'install.sh', self.latest / 'meowctl.tar.gz')

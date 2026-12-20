@@ -21,7 +21,7 @@ CONFIG=$CTL/config.yaml
 RECOVERY_CONFIG=$CTL/recovery.yaml
 LAN=${MEOW_LAN_IF:-br-lan}
 WAIT=${MEOW_WAIT:-60}
-RELEASE_PROXY=${RELEASE_PROXY:-}
+RELEASE_PROXY=${RELEASE_PROXY-https://v4.gh-proxy.org/}
 MARK=7909
 DEFAULT_OUTBOUND_MARK=18290
 DNS_PORT=18153
@@ -68,12 +68,19 @@ settings() {
 }
 
 download() {
-	local url=$RELEASE_PROXY$1 destination=$2
+	if [ -n "$RELEASE_PROXY" ]; then
+		download_url "$RELEASE_PROXY$1" "$2" && return 0
+		say 'mirror download failed; retrying GitHub directly' >&2
+	fi
+	download_url "$1" "$2"
+}
+
+download_url() {
 	if command -v curl >/dev/null 2>&1; then
 		curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 20 --max-time 600 \
-			-o "$destination" "$url"
+			-o "$2" "$1"
 	else
-		wget -q -O "$destination" "$url"
+		wget -q -O "$2" "$1"
 	fi
 }
 

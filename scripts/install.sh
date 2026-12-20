@@ -41,12 +41,20 @@ die() {
 }
 
 download() {
-	prefix=${RELEASE_PROXY:-}
+	prefix=${RELEASE_PROXY-https://v4.gh-proxy.org/}
 	case $prefix in ''|https://*/) ;; *) die 'RELEASE_PROXY must be an HTTPS URL prefix ending in /' ;; esac
+	if [ -n "$prefix" ]; then
+		download_url "$prefix$1" "$2" && return 0
+		printf 'meowctl install: mirror download failed; retrying GitHub directly\n' >&2
+	fi
+	download_url "$1" "$2"
+}
+
+download_url() {
 	if command -v curl >/dev/null 2>&1; then
-		curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 20 --max-time 600 -o "$2" "$prefix$1"
+		curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 20 --max-time 600 -o "$2" "$1"
 	else
-		wget -O "$2" "$prefix$1"
+		wget -O "$2" "$1"
 	fi
 }
 
