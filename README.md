@@ -32,35 +32,13 @@
 
 ## Install
 
-Run as root on the router:
-
 ```sh
-(
-  installer=$(mktemp /tmp/meowctl-bootstrap.XXXXXX) || exit 1
-  trap 'rm -f "$installer"' EXIT
-  url=https://github.com/steveqx/meowctl/releases/latest/download/install.sh
-  mirror=${RELEASE_PROXY-https://v4.gh-proxy.org/}
-  if [ -z "$mirror" ] || ! curl -fsSL -o "$installer" "$mirror$url"; then
-    curl -fsSL -o "$installer" "$url" || exit 1
-  fi
-  sh "$installer"
-)
+curl -fsSL https://github.com/steveqx/meowctl/releases/latest/download/install.sh | sh
 ```
-
-If the router has neither `curl` nor an HTTPS-capable `wget`, use the [local-file installation steps](docs/router.md#install-from-local-files).
-
-The installer verifies its release bundle and installs `/data/meowctl/meowctl` with its templates. Replace the provider URL placeholder in `/data/meowctl/config.yaml`, then install the core and check and start a supported mode.
-
-```sh
-cd /data/meowctl
-./meowctl install
-./meowctl check tproxy
-./meowctl start tproxy
-```
-
-Use `tun` or `redir` if the router lacks TPROXY support. See [the router guide](docs/router.md) for mode selection, configuration, and local installation.
 
 ## Manage
+
+See the [router guide](docs/router.md#install-and-run) for first-run setup, routing mode selection, and local-file installation.
 
 Run these commands from `/data/meowctl`, or call `/data/meowctl/meowctl` from any directory.
 
