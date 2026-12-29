@@ -129,7 +129,7 @@ cp "$TEST_RELEASES/$source" "$output"
                 self.run_shell(self.launcher, '--check-update', mode, rendered)
                 text = rendered.read_text()
                 self.assertEqual(text.splitlines()[0].split()[2], mode)
-                self.assertIn('  listen: 0.0.0.0:18153\n', text)
+                self.assertIn('  listen: 0.0.0.0:1153\n', text)
                 if mode == 'tun':
                     self.assertIn('\n  auto-route: false\n', text)
                 else:

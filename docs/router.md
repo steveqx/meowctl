@@ -10,7 +10,7 @@
 
 Use `tproxy` when the router supports IPv4 TPROXY. Use `tun` when `/dev/net/tun` works and TPROXY is unavailable. Use `redir` when neither is available. Keep one transparent capture service per LAN interface. ShellCrash and meow can intercept the same packets even when they use different listener ports.
 
-TUN mode sends marked LAN traffic to policy table `113` with one `ip rule`, which works with the iproute2 3.3 `ip` on older Xiaomi firmware. That firmware lacks the TPROXY kernel target, so use `redir` or `tun` there.
+TUN mode sends marked LAN traffic to policy table `115` with one `ip rule`, which works with the iproute2 3.3 `ip` on older Xiaomi firmware. That firmware lacks the TPROXY kernel target, so use `redir` or `tun` there.
 
 ## Install and run
 
@@ -71,13 +71,13 @@ RELEASE_PROXY= ./meowctl update v0.32.0
 
 ## Config and LAN capture
 
-Edit `/data/meowctl/config.yaml` and keep its three template markers. `# @gateway-dns@` supplies `enable: true` and the DNS listener. All three modes use `DNS_PORT=18153` from `meowctl` for both the listener and the firewall redirect. The `meowctl-template-v1` headers in `templates/` carry the mode’s proxy port and, for TUN, the device and IPv4 address. The rendered `meowctl-v1` header records the effective DNS port and outbound mark as well.
+Edit `/data/meowctl/config.yaml` and keep its three template markers. `# @gateway-dns@` supplies `enable: true` and the DNS listener. All three modes use `DNS_PORT=1153` from `meowctl` for both the listener and the firewall redirect. The `meowctl-template-v1` headers in `templates/` carry the mode’s proxy port and, for TUN, the device and IPv4 address. The rendered `meowctl-v1` header records the effective DNS port and outbound mark as well.
 
 The example uses `gfw.mrs` for both selective fake-IP DNS and the `PROXY` route. The `fake-ip-filter` whitelist imports `rule-set:gfw` so matching IPv4 DNS queries get fake IPs and other domains get ordinary DNS answers. Rule-set imports in `fake-ip-filter` require meow-rs v0.32.0 or later. The sniffer can classify connections that arrive with a real IP when it can read the hostname.
 
 The custom core supports `tls://` for DoT and `https://` for DoH over HTTP/1.1 in `dns.nameserver`.
 
-The default bridge is `br-lan`. Set `MEOW_LAN_IF` to use another bridge. REDIRECT listens on TCP `18292`, and TPROXY uses TCP and UDP `18293`. Leave policy table `113`, priority `10911`, and ingress mark `7909` available. The default outbound mark is `18290`. Generic capture skips router-originated traffic and private or multicast destinations. LAN queries to port 53 are redirected, including queries addressed to the router. IPv6 and encrypted DNS are outside the plain DNS redirect.
+The default bridge is `br-lan`. Set `MEOW_LAN_IF` to use another bridge. REDIRECT listens on TCP `1154`, and TPROXY uses TCP and UDP `1155`. Leave policy table `115`, priority `1150`, and ingress mark `1151` available. The default outbound mark is `1152`. Generic capture skips router-originated traffic and private or multicast destinations. LAN queries to port 53 are redirected, including queries addressed to the router. IPv6 and encrypted DNS are outside the plain DNS redirect.
 
 The binary, previews, logs, and session state share `/tmp/meowctl/`. Meow reads the generated `/data/meowctl/core/config.yaml` and uses `/data/meowctl/core` as its `-d` data directory. Its process working directory is inherited from the caller. Keep persistent edits in `/data/meowctl/config.yaml`. On a manual start, meowctl writes the rendered config to flash only when its contents change.
 

@@ -1,4 +1,4 @@
-# meowctl-template-v1 redir 18292 - -
+# meowctl-template-v1 redir 1154 - -
   - name: xiaomi-gateway
     type: redir
     listen: 0.0.0.0
