@@ -22,11 +22,11 @@ RECOVERY_CONFIG=$CTL/recovery.yaml
 LAN=${MEOW_LAN_IF:-br-lan}
 WAIT=${MEOW_WAIT:-60}
 RELEASE_PROXY=${RELEASE_PROXY-https://v4.gh-proxy.org/}
-MARK=7909
+INGRESS_MARK=7909
 DEFAULT_OUTBOUND_MARK=18290
 DNS_PORT=18153
-TABLE=113
-PROXY_PREF=10911
+CAPTURE_TABLE=113
+CAPTURE_PREF=10911
 NAT=MEOW_GW_NAT
 MANGLE=MEOW_GW_ROUTE
 ACTIVE=$DATA/config.yaml
@@ -358,7 +358,7 @@ read_config_header() {
 	done
 	[ "$dns_port" -gt 0 ] && [ "$dns_port" -le 65535 ] &&
 		[ "$outbound_mark" -gt 0 ] && [ "$outbound_mark" -le 4294967295 ] &&
-		[ "$outbound_mark" -ne "$MARK" ] || return 1
+		[ "$outbound_mark" -ne "$INGRESS_MARK" ] || return 1
 	if [ "$mode" = tun ]; then
 		case $device in ''|-|lo|*[!a-zA-Z0-9_-]*) return 1 ;; esac
 		case $address in */*) ;; *) return 1 ;; esac
@@ -398,7 +398,7 @@ check_tproxy_kernel() {
 	ipt -t mangle -N "$probe" || die 'cannot create the TPROXY kernel probe chain'
 	for proto in tcp udp; do
 		if ! ipt -t mangle -A "$probe" -p "$proto" -j TPROXY \
-			--on-port "$proxy_port" --tproxy-mark "$MARK/0xffffffff"; then
+			--on-port "$proxy_port" --tproxy-mark "$INGRESS_MARK/0xffffffff"; then
 			result=1
 			break
 		fi
@@ -602,7 +602,7 @@ uninstall_app() {
 
 routes() {
 	local output
-	if output=$(ip -4 route show table "$TABLE" 2>&1); then
+	if output=$(ip -4 route show table "$CAPTURE_TABLE" 2>&1); then
 		printf '%s\n' "$output"
 	else
 		case $output in
@@ -610,7 +610,7 @@ routes() {
 			'Dump terminated')
 				# Some firmware prints only this when the requested table is absent.
 				output=$(ip -4 route show table all) || return 1
-				printf '%s\n' "$output" | awk -v table="$TABLE" '
+				printf '%s\n' "$output" | awk -v table="$CAPTURE_TABLE" '
 					{ for (i=1; i<NF; i++) if ($i=="table" && $(i+1)==table) { print; break } }
 				' ;;
 			*) say "$output" >&2; return 1 ;;
@@ -656,11 +656,11 @@ check_start_conditions() {
 	done
 	[ "$mode" != redir ] || return 0
 	rules=$(ip -4 rule show) || die 'cannot read IPv4 policy rules'
-	if printf '%s\n' "$rules" | grep -q "^$PROXY_PREF:"; then
-		die "policy rule priority $PROXY_PREF is in use"
+	if printf '%s\n' "$rules" | grep -q "^$CAPTURE_PREF:"; then
+		die "policy rule priority $CAPTURE_PREF is in use"
 	fi
-	rules=$(routes) || die "cannot inspect routing table $TABLE"
-	[ -z "$rules" ] || die "routing table $TABLE is in use"
+	rules=$(routes) || die "cannot inspect routing table $CAPTURE_TABLE"
+	[ -z "$rules" ] || die "routing table $CAPTURE_TABLE is in use"
 	if [ "$mode" = tun ] && ip link show dev "$device" >/dev/null 2>&1; then
 		die "TUN device already exists: $device"
 	fi
@@ -752,7 +752,7 @@ change_route() {
 		route_present || result=$?
 		case $result in 0) ;; 1) return 0 ;; *) return 1 ;; esac
 	fi
-	ip -4 route "$verb" "$@" table "$TABLE"
+	ip -4 route "$verb" "$@" table "$CAPTURE_TABLE"
 }
 
 route_present() {
@@ -772,7 +772,7 @@ change_policy() {
 		printf '%s\n' "$output" | grep -q "^$pref:" || return 0
 		ip -4 rule del pref "$pref"
 	else
-		ip -4 rule add pref "$pref" iif "$LAN" fwmark "$MARK" lookup "$TABLE"
+		ip -4 rule add pref "$pref" iif "$LAN" fwmark "$INGRESS_MARK" lookup "$CAPTURE_TABLE"
 	fi
 }
 
@@ -784,8 +784,8 @@ change_network_step() {
 		nat-prerouting-hook) change_rule "$verb" nat PREROUTING -i "$LAN" -j "$NAT" ;;
 		mangle-prerouting-hook) change_rule "$verb" mangle PREROUTING -i "$LAN" -j "$MANGLE" ;;
 		capture-route) change_route "$verb" ;;
-		capture-table-rule) change_policy "$verb" "$PROXY_PREF" ;;
-		lan-to-tun-forward) change_rule "$verb" filter FORWARD -i "$LAN" -o "$device" -m mark --mark "$MARK" -j ACCEPT ;;
+		capture-table-rule) change_policy "$verb" "$CAPTURE_PREF" ;;
+		lan-to-tun-forward) change_rule "$verb" filter FORWARD -i "$LAN" -o "$device" -m mark --mark "$INGRESS_MARK" -j ACCEPT ;;
 		tun-to-lan-forward) change_rule "$verb" filter FORWARD -i "$device" -o "$LAN" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT ;;
 		*) return 1 ;;
 	esac
@@ -831,9 +831,9 @@ prepare_policy() {
 		# Leave plain DNS for the later NAT hook, including queries to public resolvers.
 		ipt -t mangle -A "$MANGLE" -p "$proto" --dport 53 -j RETURN || return 1
 		if [ "$mode" = tproxy ]; then
-			ipt -t mangle -A "$MANGLE" -p "$proto" -j TPROXY --on-port "$proxy_port" --tproxy-mark "$MARK/0xffffffff" || return 1
+			ipt -t mangle -A "$MANGLE" -p "$proto" -j TPROXY --on-port "$proxy_port" --tproxy-mark "$INGRESS_MARK/0xffffffff" || return 1
 		else
-			ipt -t mangle -A "$MANGLE" -p "$proto" -j MARK --set-mark "$MARK" || return 1
+			ipt -t mangle -A "$MANGLE" -p "$proto" -j MARK --set-mark "$INGRESS_MARK" || return 1
 		fi
 	done
 	add_network_step capture-route || return 1
