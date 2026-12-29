@@ -243,13 +243,9 @@ install_binary() {
 	if alive; then say 'running process stays on its current binary; use restart to apply the update'; fi
 }
 
-mode_template() {
-	cat "$APP/templates/$1.yaml.in"
-}
-
 render_mode() {
 	local selected=$1 output=$2 overlay
-	overlay=$(mode_template "$selected") || return 1
+	overlay=$(cat "$APP/templates/$selected.yaml.in") || return 1
 	printf '%s\n' "$overlay" | awk -v selected="$selected" -v default_mark="$DEFAULT_OUTBOUND_MARK" \
 		-v dns="$DNS_PORT" -v template_tag="$TEMPLATE_TAG" -v header_tag="$HEADER_TAG" '
 		function fail(message) {
@@ -766,13 +762,13 @@ route_present() {
 }
 
 change_policy() {
-	local verb=$1 pref=$2 output
+	local verb=$1 output
 	if [ "$verb" = del ]; then
 		output=$(ip -4 rule show) || return 1
-		printf '%s\n' "$output" | grep -q "^$pref:" || return 0
-		ip -4 rule del pref "$pref"
+		printf '%s\n' "$output" | grep -q "^$CAPTURE_PREF:" || return 0
+		ip -4 rule del pref "$CAPTURE_PREF"
 	else
-		ip -4 rule add pref "$pref" iif "$LAN" fwmark "$INGRESS_MARK" lookup "$CAPTURE_TABLE"
+		ip -4 rule add pref "$CAPTURE_PREF" iif "$LAN" fwmark "$INGRESS_MARK" lookup "$CAPTURE_TABLE"
 	fi
 }
 
@@ -784,7 +780,7 @@ change_network_step() {
 		nat-prerouting-hook) change_rule "$verb" nat PREROUTING -i "$LAN" -j "$NAT" ;;
 		mangle-prerouting-hook) change_rule "$verb" mangle PREROUTING -i "$LAN" -j "$MANGLE" ;;
 		capture-route) change_route "$verb" ;;
-		capture-table-rule) change_policy "$verb" "$CAPTURE_PREF" ;;
+		capture-table-rule) change_policy "$verb" ;;
 		lan-to-tun-forward) change_rule "$verb" filter FORWARD -i "$LAN" -o "$device" -m mark --mark "$INGRESS_MARK" -j ACCEPT ;;
 		tun-to-lan-forward) change_rule "$verb" filter FORWARD -i "$device" -o "$LAN" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT ;;
 		*) return 1 ;;
@@ -972,6 +968,10 @@ launch_session() {
 
 prepare_mode_config() {
 	local selected=$1
+	case $selected in
+		redir|tproxy|tun) ;;
+		*) die 'choose redir, tproxy, or tun' ;;
+	esac
 	config_staging=$(mktemp -d "$RUN/.config.XXXXXX") || die 'cannot stage a config'
 	candidate_config=$config_staging/candidate.yaml
 	render_mode "$selected" "$candidate_config" || die "could not render $selected from config.yaml"
@@ -983,10 +983,6 @@ start_mode() {
 	local requested=${1:-}
 	require_stopped
 	if [ -z "$requested" ]; then requested=$(default_mode) || exit 1; fi
-	case $requested in
-		redir|tproxy|tun) ;;
-		*) die 'choose redir, tproxy, or tun' ;;
-	esac
 	prepare_mode_config "$requested"
 	start_session "$candidate_config"
 }
@@ -1209,10 +1205,6 @@ case $1 in
 	check)
 		lock
 		requested=${2:-}
-		case $requested in
-			redir|tproxy|tun) ;;
-			*) die 'choose redir, tproxy, or tun' ;;
-		esac
 		prepare_mode_config "$requested"
 		mkdir -p "$RENDERED" && copy_config "$candidate_config" "$RENDERED/$requested.yaml" ||
 			die "cannot save rendered $requested config"

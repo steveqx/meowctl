@@ -232,6 +232,11 @@ exec sleep 120
         self.assertFalse((self.runtime / 'process.state').exists())
         self.assertEqual(list(self.root.glob('network.*')), [])
 
+    def test_unknown_mode_is_rejected_by_start_and_check(self):
+        for command in ('start', 'check'):
+            with self.subTest(command=command):
+                self.assertIn('choose redir, tproxy, or tun', self.cli(command, 'nope', code=1).stderr)
+
     def test_status_reports_gateway_details(self):
         self.cli('start', 'tproxy', MEOW_BIN=str(self.core))
         details = self.cli('status').stdout
