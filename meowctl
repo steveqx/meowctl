@@ -1063,7 +1063,12 @@ recover_session() {
 	start_session "$RECOVERY_CONFIG"
 }
 
+status_line() {
+	printf '%-10s %s\n' "$1" "$2"
+}
+
 status() {
+	local version started now ports staged
 	alive || { say 'stopped or process exited'; [ ! -s "$JOURNAL" ] || say 'gateway state remains; run stop'; return 1; }
 	read_session_header || die 'missing active configuration or interface state'
 	ready || die 'meow is running but a listener or TUN interface is missing'
@@ -1072,7 +1077,44 @@ status() {
 		change_network_step check mangle-prerouting-hook || die 'meow is running but the capture hook is missing'
 		route_present || die 'meow is running but the capture route is missing'
 	fi
-	say "$mode active on $LAN (pid $pid)"
+	status_line mode "$mode on $LAN"
+	started=$(stat -c %Y "$PROCESS_STATE" 2>/dev/null) || started=
+	now=$(date +%s)
+	case $started in ''|*[!0-9]*) started= ;; esac
+	if [ -z "$started" ] || [ "$now" -lt "$started" ]; then
+		status_line process "pid $pid"
+	else
+		status_line process "pid $pid, up $(((now - started) / 3600))h $(((now - started) % 3600 / 60))m"
+	fi
+	version=$("/proc/$pid/exe" --version 2>/dev/null) || version=unknown
+	status_line core "$version"
+	if [ "$mode" = redir ]; then
+		ports="dns $dns_port, redir $proxy_port"
+	elif [ "$mode" = tproxy ]; then
+		ports="dns $dns_port, tproxy $proxy_port"
+	else
+		ports="dns $dns_port"
+		status_line tun "$device $address"
+	fi
+	status_line ports "$ports"
+	if [ "$mode" = redir ]; then
+		status_line marks "outbound $outbound_mark"
+	else
+		status_line marks "ingress $INGRESS_MARK, outbound $outbound_mark"
+		status_line routing "table $CAPTURE_TABLE, priority $CAPTURE_PREF"
+	fi
+	if command -v uci >/dev/null 2>&1 && boot_enabled; then
+		status_line boot 'starts at reboot'
+	else
+		status_line boot 'does not start at reboot'
+	fi
+	staged=$RUN/.status.$$
+	if ! render_mode "$mode" "$staged" >/dev/null 2>&1; then
+		status_line config "config.yaml does not render for $mode; restart would fail"
+	elif ! cmp -s "$staged" "$ACTIVE"; then
+		status_line config 'config.yaml changed since start; run restart'
+	fi
+	rm -f "$staged"
 }
 
 show_help() {

@@ -211,7 +211,7 @@ exec sleep 120
 
     def test_core_exit_detaches_capture_even_during_another_command(self):
         self.cli('start', 'tproxy', MEOW_BIN=str(self.core))
-        self.assertIn('active', self.cli('status').stdout)
+        self.assertIn('on br-lan', self.cli('status').stdout)
         self.assertIn('mock core started', self.cli('logs').stdout)
         check = subprocess.Popen(['sh', self.launcher, 'check', 'tproxy'], stdout=subprocess.DEVNULL,
                                  env={**self.env, 'MEOW_BIN': str(self.core), 'TEST_HOLD_COMMAND': '1'})
@@ -232,6 +232,19 @@ exec sleep 120
         self.assertFalse((self.runtime / 'process.state').exists())
         self.assertEqual(list(self.root.glob('network.*')), [])
 
+    def test_status_reports_gateway_details(self):
+        self.cli('start', 'tproxy', MEOW_BIN=str(self.core))
+        details = self.cli('status').stdout
+        for expected in ('mode       tproxy on br-lan', 'process    pid ', 'core       ',
+                         'ports      dns 1153, tproxy 1155', 'marks      ingress 1151, outbound 1152',
+                         'routing    table 115, priority 1150', 'boot       does not start at reboot'):
+            self.assertIn(expected, details)
+        for removed in ('log ', 'traffic', 'dashboard'):
+            self.assertNotIn(removed, details)
+        self.assertNotIn('config.yaml changed', details)
+        self.config.write_text(self.config.read_text() + '\n# local edit\n')
+        self.assertIn('config.yaml changed since start', self.cli('status').stdout)
+
     def test_restart_rolls_back_to_previous_config(self):
         self.cli('start', 'redir', MEOW_BIN=str(self.core))
         active = self.root / 'core' / 'config.yaml'
@@ -240,7 +253,7 @@ exec sleep 120
         failed = self.cli('restart', MEOW_BIN=str(self.core), code=1)
         self.assertIn('previous config restored', failed.stderr)
         self.assertEqual(previous, active.read_bytes())
-        self.assertIn('active', self.cli('status').stdout)
+        self.assertIn('on br-lan', self.cli('status').stdout)
 
     def test_boot_recreates_runtime_from_disk_once_and_never_respawns(self):
         self.make_release('v0.32.1')
@@ -254,7 +267,7 @@ exec sleep 120
         self.cli('--boot', TEST_BOOT='1')
         self.assertTrue(os.access(self.runtime / 'meow', os.X_OK))
         self.assertIn('redir active', (self.runtime / 'boot.log').read_text())
-        self.assertIn('redir active', self.cli('status').stdout)
+        self.assertIn('redir on br-lan', self.cli('status').stdout)
         self.cli('stop')
         self.cli('--boot', TEST_BOOT='1')
         self.assertFalse((self.runtime / 'process.state').exists())
