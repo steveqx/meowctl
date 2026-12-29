@@ -10,6 +10,8 @@
 
 Use `tproxy` when the router supports IPv4 TPROXY. Use `tun` when `/dev/net/tun` works and TPROXY is unavailable. Use `redir` when neither is available. Keep one transparent capture service per LAN interface. ShellCrash and meow can intercept the same packets even when they use different listener ports.
 
+TUN mode sends marked LAN traffic to policy table `113` with one `ip rule`, which works with the iproute2 3.3 `ip` on older Xiaomi firmware. That firmware lacks the TPROXY kernel target, so use `redir` or `tun` there.
+
 ## Install and run
 
 Use the [bootstrap command](../README.md#install) as root on the router. It installs `/data/meowctl/meowctl` and seeds `/data/meowctl/config.yaml` from the example. Replace the provider URL placeholder in that source file. Then run:
@@ -75,7 +77,7 @@ The example uses `gfw.mrs` for both selective fake-IP DNS and the `PROXY` route.
 
 The custom core supports `tls://` for DoT and `https://` for DoH over HTTP/1.1 in `dns.nameserver`.
 
-The default bridge is `br-lan`. Set `MEOW_LAN_IF` to use another bridge. REDIRECT listens on TCP `18292`, and TPROXY uses TCP and UDP `18293`. Leave policy table `113`, priorities `10909` and `10911`, and ingress mark `7909` available. The default outbound mark is `18290`. Generic capture skips router-originated traffic and private or multicast destinations. LAN queries to port 53 are redirected, including queries addressed to the router. IPv6 and encrypted DNS are outside the plain DNS redirect.
+The default bridge is `br-lan`. Set `MEOW_LAN_IF` to use another bridge. REDIRECT listens on TCP `18292`, and TPROXY uses TCP and UDP `18293`. Leave policy table `113`, priority `10911`, and ingress mark `7909` available. The default outbound mark is `18290`. Generic capture skips router-originated traffic and private or multicast destinations. LAN queries to port 53 are redirected, including queries addressed to the router. IPv6 and encrypted DNS are outside the plain DNS redirect.
 
 The binary, previews, logs, and session state share `/tmp/meowctl/`. Meow reads the generated `/data/meowctl/core/config.yaml` and uses `/data/meowctl/core` as its `-d` data directory. Its process working directory is inherited from the caller. Keep persistent edits in `/data/meowctl/config.yaml`. On a manual start, meowctl writes the rendered config to flash only when its contents change.
 
