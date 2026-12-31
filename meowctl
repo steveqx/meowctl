@@ -75,17 +75,13 @@ download() {
 }
 
 download_url() {
-	if command -v curl >/dev/null 2>&1; then
-		curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 20 --max-time 600 \
-			-o "$2" "$1"
-	else
-		wget -q -O "$2" "$1"
-	fi
+	curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 20 --max-time 600 \
+		-o "$2" "$1"
 }
 
 need_downloader() {
 	case $RELEASE_PROXY in ''|https://*/) ;; *) die 'RELEASE_PROXY must be an HTTPS URL prefix ending in /' ;; esac
-	command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || die 'downloads need curl or wget'
+	command -v curl >/dev/null 2>&1 || die 'downloads need curl'
 }
 
 valid_tag() {
@@ -414,23 +410,20 @@ cleanup_lock() {
 	done
 }
 
-flock_cmd() {
-	if command -v flock >/dev/null 2>&1; then flock "$@"; else busybox flock "$@"; fi
-}
-
 lock() {
 	[ "$(id -u)" = 0 ] || die 'this command requires root'
+	command -v flock >/dev/null 2>&1 || die 'this command requires util-linux flock'
 	[ ! -L "$RUN" ] && mkdir -p "$RUN" && [ "$(stat -c '%u:%a' "$RUN")" = 0:700 ] ||
 		die "runtime directory must be owned by root and mode 0700: $RUN"
 	exec 9>> "$RUN/command.lock" || die 'cannot open the meowctl command lock'
-	flock_cmd -n 9 || die 'cannot lock meowctl; check for another command or missing flock support'
+	flock -n 9 || die 'cannot lock meowctl; check for another command'
 	trap cleanup_lock EXIT
 	trap 'interrupted=1' HUP INT TERM
 }
 
 # Crash cleanup can run while the command lock is held by a download or config test.
 with_session_lock() {
-	flock_cmd -w 30 8 || { say 'cannot lock gateway state' >&2; return 1; }
+	flock -w 30 8 || { say 'cannot lock gateway state' >&2; return 1; }
 	"$@"
 } 8>> "$RUN/session.lock"
 

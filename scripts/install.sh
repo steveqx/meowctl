@@ -41,6 +41,7 @@ die() {
 }
 
 download() {
+	command -v curl >/dev/null 2>&1 || die 'downloads need curl'
 	prefix=${RELEASE_PROXY-https://v4.gh-proxy.org/}
 	case $prefix in ''|https://*/) ;; *) die 'RELEASE_PROXY must be an HTTPS URL prefix ending in /' ;; esac
 	if [ -n "$prefix" ]; then
@@ -51,11 +52,7 @@ download() {
 }
 
 download_url() {
-	if command -v curl >/dev/null 2>&1; then
-		curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 20 --max-time 600 -o "$2" "$1"
-	else
-		wget -O "$2" "$1"
-	fi
+	curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 20 --max-time 600 -o "$2" "$1"
 }
 
 main "$@"

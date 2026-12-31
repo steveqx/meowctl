@@ -42,6 +42,8 @@ See the [router guide](docs/router.md#install-and-run) for first-run setup, rout
 
 Run these commands from `/data/meowctl`, or call `/data/meowctl/meowctl` from any directory.
 
+Gateway and update commands require util-linux `flock`, as provided by the Xiaomi BE6500, AX6000 and AX5 firmware.
+
 | Command | Action |
 | --- | --- |
 | `./meowctl self-update [tag]` | Update meowctl and its `templates/` directory from the `steveqx/meowctl` releases. |
