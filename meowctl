@@ -5,6 +5,9 @@ export LC_ALL=C
 
 MEOWCTL_VERSION=development
 CTL=${MEOWCTL_DIR:-/data/meowctl}
+if [ -f "$CTL/local.sh" ]; then
+	. "$CTL/local.sh" || exit 1
+fi
 DATA=${MEOW_DIR:-$CTL/core}
 RUN=${MEOW_RUN_DIR:-/tmp/meowctl}
 BIN=${MEOW_BIN:-$RUN/meow}

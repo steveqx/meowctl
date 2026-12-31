@@ -53,6 +53,17 @@ Gateway and update commands require util-linux `flock`, as provided by the Xiaom
 | `./meowctl boot status` | Check startup at reboot. See the [router guide](docs/router.md#startup-at-reboot) for enabling or disabling it. |
 | `./meowctl uninstall [--purge]` | Stop and remove meowctl. Use `--purge` to also remove its config and standard provider directories. |
 
+### Router-local environment
+
+Put router-specific shell exports in `/data/meowctl/local.sh`. The launcher sources this file for manual commands, boot, and update validation. Keep it root-owned and writable only by root because it runs as shell code.
+
+For a BE6500 with the local TPROXY plugin and a dashboard in RAM:
+
+```sh
+export XTABLES_LIBDIR=/usr/lib/iptables:/data/meowctl/xtlib
+export SAFE_PATHS=/tmp/meowctl/ui
+```
+
 ## Publish a release
 
 Push changes to `main`. A push that changes meowctl, its templates, the packaging scripts, the tests, or the publish workflow triggers one release build. If the push contains several commits, the workflow builds the last commit in the push.
