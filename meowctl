@@ -1003,39 +1003,36 @@ reapply_firewall() {
 	return 1
 }
 
+# Start in a subshell so a failed attempt keeps the staged configs for rollback.
+try_start() (
+	trap - EXIT
+	trap 'interrupted=1' HUP INT TERM
+	"$@"
+)
+
 restart_session() {
-	local selected=$1 old_lan='' new_lan=$LAN
+	local selected=$1 running=''
 	check_active_path
 	if alive; then
 		read_session_header || die 'cannot read the running session header'
-		old_lan=$LAN
-		if [ -z "${MEOW_LAN_IF:-}" ]; then new_lan=$old_lan; fi
+		running=$LAN
+		LAN=${MEOW_LAN_IF:-$running}
 	fi
-	LAN=$new_lan
 	prepare_mode_config "$selected"
-	if [ -n "$old_lan" ]; then
+	if [ -n "$running" ]; then
 		cp "$ACTIVE" "$config_staging/running.yaml" || die 'cannot snapshot the running session'
 	fi
 	[ "$interrupted" = 0 ] || die 'restart interrupted'
 	stop_session || die 'could not stop the existing session; retry stop'
-	LAN=$new_lan
-	if [ "$interrupted" = 0 ] && (
-		trap - EXIT
-		trap 'interrupted=1' HUP INT TERM
-		start_session "$candidate_config"
-	); then
+	if [ "$interrupted" = 0 ] && try_start start_session "$candidate_config"; then
 		return 0
 	fi
-	if [ -n "$old_lan" ] && ! session_state_exists; then
+	if [ -n "$running" ] && ! session_state_exists; then
 		say 'restart failed; restoring the previous config'
-		LAN=$old_lan
+		LAN=$running
 		interrupted=0
-		if (
-			trap - EXIT
-			trap 'interrupted=1' HUP INT TERM
-			validate_config "$config_staging/running.yaml"
-			start_session "$config_staging/running.yaml"
-		); then
+		if try_start validate_config "$config_staging/running.yaml" &&
+			try_start start_session "$config_staging/running.yaml"; then
 			die 'restart failed; previous config restored'
 		fi
 	fi
@@ -1102,7 +1099,7 @@ Run the gateway
   check <mode>      Render and validate the config for a routing mode.
   start [mode]      Render the config and start meow. Defaults to the last
                     successful mode, or tproxy on a fresh install.
-  restart           Validate edits and restart in the current mode.
+  restart [mode]    Validate edits and restart, in the current mode by default.
   stop              Stop meow and remove its routing rules.
   status            Check the process, listeners, and routing rules.
   logs [-f]         Show the last 100 log lines, or follow the log with -f.
@@ -1112,7 +1109,6 @@ Routing modes
   tproxy            TPROXY for TCP and UDP. Needs kernel and iptables support.
   tun               TUN for TCP and UDP. Requires /dev/net/tun.
   All modes capture plain DNS on TCP and UDP port 53.
-  To switch modes, run meowctl stop, then meowctl start <mode>.
 
 Startup at reboot
   boot enable       Start meow from the recovery snapshot at reboot.
@@ -1187,9 +1183,9 @@ case $1 in
 		;;
 	start) lock; start_mode "${2:-}" ;;
 	restart)
-		[ "$#" -eq 1 ] || die 'restart keeps the current mode; use stop then start <mode> to switch modes'
+		[ "$#" -le 2 ] || die 'usage: meowctl restart [mode]'
 		lock
-		requested=$(default_mode) || exit 1
+		requested=${2:-$(default_mode)}
 		restart_session "$requested"
 		;;
 	stop) lock; stop_session || die 'cleanup incomplete; retry stop'; say 'stopped' ;;

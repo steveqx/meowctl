@@ -14,7 +14,7 @@
 - **Mode templates** render one editable `config.yaml` into the active core config with the chosen listener and DNS settings.
 - **Preflight checks** validate YAML, probe IPv4 TCP and UDP TPROXY rules or check `/dev/net/tun`, and save a rendered preview with `check <mode>`.
 - **Startup readiness** checks for listener and routing conflicts, then waits for meow’s listeners before attaching capture hooks.
-- **Safe restart** validates edits before stopping meow, keeps the current routing mode, and attempts rollback if the new start fails.
+- **Safe restart** validates edits before stopping meow, keeps the current routing mode unless another is given, and attempts rollback if the new start fails.
 - **Recovery snapshot** records the config and mode after a successful start for use at reboot.
 - **Opt-in boot startup** makes one background attempt from `recovery.yaml` and the saved core after the LAN gets an IPv4 address, and restores the gateway rules after firewall reloads.
 - **Crash cleanup** removes every rule, chain, and route meowctl owns when the core exits, without respawning it.
@@ -49,7 +49,7 @@ Gateway and update commands require util-linux `flock`, as provided by the Xiaom
 | `./meowctl self-update [tag]` | Update meowctl and its `templates/` directory from the `steveqx/meowctl` releases. |
 | `./meowctl install [tag]` | Install the custom core for this router from the `steveqx/meowctl` core releases, or reuse the installed core. |
 | `./meowctl update [tag]` | Update the custom core from the `steveqx/meowctl` core releases. |
-| `./meowctl restart` | Apply staged changes to the running gateway. |
+| `./meowctl restart [mode]` | Apply staged changes to the running gateway, optionally in another routing mode. |
 | `./meowctl boot status` | Check startup at reboot. See the [router guide](docs/router.md#startup-at-reboot) for enabling or disabling it. |
 | `./meowctl uninstall [--purge]` | Stop and remove meowctl. Use `--purge` to also remove its config and standard provider directories. |
 

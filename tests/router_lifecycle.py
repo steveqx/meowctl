@@ -280,6 +280,13 @@ exec sleep 120
         self.assertEqual(previous, active.read_bytes())
         self.assertIn('on br-lan', self.cli('status').stdout)
 
+    def test_restart_switches_modes_and_then_keeps_the_new_mode(self):
+        self.cli('start', 'redir', MEOW_BIN=str(self.core))
+        self.cli('restart', 'tproxy', MEOW_BIN=str(self.core))
+        self.assertIn('tproxy on br-lan', self.cli('status').stdout)
+        self.cli('restart', MEOW_BIN=str(self.core))
+        self.assertIn('tproxy on br-lan', self.cli('status').stdout)
+
     def test_firewall_reload_restores_missing_rules(self):
         self.cli('start', 'tproxy', MEOW_BIN=str(self.core))
         for hook in self.root.glob('network.*'):

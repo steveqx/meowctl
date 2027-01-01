@@ -27,7 +27,7 @@ cd /data/meowctl
 - `check <mode>` renders and validates the current config, then prints the generated path under `/tmp/meowctl/rendered/`. The TPROXY check exercises TCP and UDP rules in a temporary, unhooked chain. The TUN check verifies that `/dev/net/tun` exists.
 - `start [mode]` renders the current config to `/data/meowctl/core/config.yaml`. With no argument, it uses the last successful routing mode recorded in `/data/meowctl/recovery.yaml`, or `tproxy` on a fresh install.
 - `status` prints the mode, process, core version, ports, marks, routing table and priority, boot setting, and whether `config.yaml` changed since start. It exits non-zero with a specific message when meow, a listener, a firewall hook, or the capture route is missing.
-- `restart` validates edits before stopping meow, keeps the current routing mode, and attempts to restore the previous running config if startup fails. To change modes, run `stop` followed by `start <mode>`.
+- `restart [mode]` validates edits before stopping meow, keeps the current routing mode unless another is given, and attempts to restore the previous running config if startup fails.
 - `logs` prints the last 100 lines. Use `logs -f` to follow the current session and run it again after a restart. The log grows in RAM until the next start replaces it. The example config uses warning-level logging to limit routine output.
 - `/data/meowctl/recovery.yaml` is the snapshot used for startup at reboot. It survives reboot and is refreshed after a successful start when its contents change.
 
