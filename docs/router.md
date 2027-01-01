@@ -60,7 +60,7 @@ sh install.sh meowctl.tar.gz
 
 ### Binary updates
 
-`meowctl` prefers the smaller XZ core archive when the router can extract it and the release provides it. It falls back to gzip on routers such as the AX5 and for older releases.
+`meowctl` downloads the smaller XZ core archive when the router's `tar` can extract it, and gzip on routers such as the AX5. Releases without an XZ archive, published before XZ builds were added, install only on routers that use gzip.
 
 `install [tag]` reuses the saved core archive if one exists. For a fresh install or `update` without a tag, meowctl reads `latest.txt` from the `meow-rs-index` branch. Use `update [tag]` to change the installed core or fetch a same-version rebuild. `v0.32.0` and `core-v0.32.0` both select the `core-v0.32.0` release in `steveqx/meowctl`. The repository publishes static musl binaries for `aarch64` and `armv7l`. `meowctl` verifies the published SHA-256 and stages the archive under that checksum in `/data/meowctl/releases/`. It switches `current.release` only after the new archive is in place, then removes superseded archives. After reboot it can unpack the selected archive into `/tmp/meowctl` without downloading again.
 

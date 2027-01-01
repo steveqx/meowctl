@@ -162,7 +162,7 @@ exec sleep 120
         return checksum
 
     def test_interrupted_core_commit_keeps_previous_archive(self):
-        first = self.make_release('v0.32.0')
+        first = self.make_release('v0.32.0', 'xz')
         second = self.make_release('v0.32.1', 'xz')
         self.cli('install', 'v0.32.0')
         self.cli('update', 'v0.32.1', TEST_INTERRUPT_RELEASE='1', code=-signal.SIGKILL)
@@ -204,22 +204,13 @@ exec sleep 120
         self.assertIn('format=xz\n', record.read_text())
         self.assertEqual(list(self.release.glob('*.tar.*')), [self.release / f'meow-core-{checksum}.tar.xz'])
 
-    def test_core_falls_back_when_xz_archive_is_unavailable(self):
-        tag = 'v0.32.1'
-        checksum = self.make_release(tag)
-        self.make_release(tag, 'xz')
-        next(self.assets.glob('*.tar.xz')).unlink()
-        result = self.cli('install', tag)
-        self.assertIn('XZ download failed; trying gzip', result.stderr)
-        self.assertEqual(list(self.release.glob('*.tar.*')), [self.release / f'meow-core-{checksum}.tar.gz'])
-
     def test_invalid_or_unavailable_core_index_allows_an_explicit_tag(self):
         index = self.assets / 'latest.txt'
         self.assertIn('try an explicit tag', self.cli('install', code=1).stderr)
         index.write_text('v0.32.0\nv0.32.1\n')
         self.assertIn('invalid tag in the meow-rs core index', self.cli('install', code=1).stderr)
         self.assertFalse((self.release / 'current.release').exists())
-        self.make_release('v0.32.1')
+        self.make_release('v0.32.1', 'xz')
         self.assertIn('meow 0.32.1', self.cli('install', 'v0.32.1').stdout)
 
     def test_interrupted_rule_addition_can_be_stopped(self):

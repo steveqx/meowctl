@@ -70,16 +70,13 @@ settings() {
 }
 
 download() {
-	if [ -n "$RELEASE_PROXY" ]; then
-		download_url "$RELEASE_PROXY$1" "$2" && return 0
-		say 'mirror download failed; retrying GitHub directly' >&2
-	fi
-	download_url "$1" "$2"
-}
-
-download_url() {
-	curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 20 --max-time 600 \
-		-o "$2" "$1"
+	local url
+	for url in ${RELEASE_PROXY:+"$RELEASE_PROXY$1"} "$1"; do
+		curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 20 --max-time 600 \
+			-o "$2" "$url" && return 0
+		[ "$url" = "$1" ] || say 'mirror download failed; retrying GitHub directly' >&2
+	done
+	return 1
 }
 
 need_downloader() {
@@ -103,8 +100,10 @@ archive_sha256() {
 	fi
 }
 
-read_archive_checksum() {
-	local sidecar=$1 asset=$2
+# Download the published .sha256 sidecar for url and set checksum for its asset.
+fetch_checksum() {
+	local url=$1 sidecar=$2 asset=${1##*/}
+	download "$url.sha256" "$sidecar" || return 1
 	checksum=$(awk -v asset="$asset" '
 		NF == 2 && ($2 == asset || $2 == "*" asset) { print tolower($1); count++ }
 		END { if (count != 1) exit 1 }
@@ -125,7 +124,6 @@ read_release_record() {
 	case $release_format in ''|gz) release_format=gz ;; xz) ;; *) return 1 ;; esac
 	valid_tag "$release_tag" &&
 		printf '%s\n' "$release_sha256" | grep -Eq '^[0-9a-f]{64}$' &&
-		[ "$(printf '%s\n' "$release_tag" | wc -l)" -eq 1 ] &&
 		[ "$(printf '%s\n' "$release_sha256" | wc -l)" -eq 1 ] || return 1
 	CORE_ARCHIVE=$RELEASES/meow-core-$release_sha256.tar.$release_format
 }
@@ -223,28 +221,21 @@ install_binary() {
 		valid_tag "$tag" || die "expected a core release tag such as v0.32.0, got: $tag"
 	fi
 	name=meow-$tag-$target
-	for format in xz gz; do
-		asset=$name.tar.$format
-		url=$APP_RELEASES/download/core-$tag/$asset
-		if [ "$format" = xz ]; then
-			tar_supports_xz && download "$url.sha256" "$download_staging/checksum" 2>/dev/null || continue
-		else
-			download "$url.sha256" "$download_staging/checksum" || die "cannot download the checksum for $asset"
-		fi
-		read_archive_checksum "$download_staging/checksum" "$asset"
-		if read_release_record && [ -s "$CORE_ARCHIVE" ] && [ "$release_tag" = "$tag" ] &&
-			[ "$release_format" = "$format" ] && grep -Fxq "source=$REPO" "$CORE_RELEASE" &&
-			[ "$release_sha256" = "$checksum" ] && [ "$(archive_sha256 "$CORE_ARCHIVE")" = "$checksum" ]; then
-			ensure_binary
-			prune_core_archives "$CORE_ARCHIVE"
-			say "core-$tag is already installed"
-			return 0
-		fi
-		say "downloading $asset"
-		if download "$url" "$download_staging/$asset"; then break; fi
-		[ "$format" = xz ] || die "cannot download $asset"
-		say 'XZ download failed; trying gzip' >&2
-	done
+	format=gz
+	if tar_supports_xz; then format=xz; fi
+	asset=$name.tar.$format
+	url=$APP_RELEASES/download/core-$tag/$asset
+	fetch_checksum "$url" "$download_staging/checksum" || die "cannot download the checksum for $asset"
+	if read_release_record && [ -s "$CORE_ARCHIVE" ] && [ "$release_tag" = "$tag" ] &&
+		[ "$release_format" = "$format" ] && grep -Fxq "source=$REPO" "$CORE_RELEASE" &&
+		[ "$release_sha256" = "$checksum" ] && [ "$(archive_sha256 "$CORE_ARCHIVE")" = "$checksum" ]; then
+		ensure_binary
+		prune_core_archives "$CORE_ARCHIVE"
+		say "core-$tag is already installed"
+		return 0
+	fi
+	say "downloading $asset"
+	download "$url" "$download_staging/$asset" || die "cannot download $asset"
 	verify_archive "$download_staging/$asset" "$asset"
 	member=$name/meow
 	reported=$(extract_core_binary "$download_staging/$asset" "$member" "$download_staging/meow" "$tag") ||
@@ -603,9 +594,8 @@ self_update() {
 		return 0
 	fi
 	url=$APP_RELEASES/download/$tag/meowctl.tar.gz
-	download "$url.sha256" "$app_download/checksum" &&
+	fetch_checksum "$url" "$app_download/checksum" &&
 		download "$url" "$app_download/meowctl.tar.gz" || die "cannot download meowctl $tag and its checksum"
-	read_archive_checksum "$app_download/checksum" meowctl.tar.gz
 	verify_archive "$app_download/meowctl.tar.gz" meowctl.tar.gz
 	stage_app "$app_download/meowctl.tar.gz" "$tag"
 	selected=$(default_mode) || exit 1
