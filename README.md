@@ -78,7 +78,7 @@ sh scripts/package-release.sh v0.2.42 /tmp/meowctl-v0.2.42
 
 ## ARM musl core builds
 
-GitHub Actions checks the latest stable `meow-rs` release daily at 02:18 China Standard Time (18:18 UTC). If its `core-vX.Y.Z` release is missing, the workflow builds the upstream tag for `aarch64-unknown-linux-musl` and `armv7-unknown-linux-musleabihf` and publishes both archives and SHA-256 files in a regular release.
+GitHub Actions checks the latest stable `meow-rs` release daily at 02:18 China Standard Time (18:18 UTC). If its `core-vX.Y.Z` release is missing, the workflow builds the upstream tag for `aarch64-unknown-linux-musl` and `armv7-unknown-linux-musleabihf` and publishes `.tar.gz` and `.tar.xz` archives with SHA-256 files for both targets.
 
 Once the upstream release has both published router builds, the core workflow records its version in `latest.txt` on the `meow-rs-index` branch. `meowctl update` and a fresh `meowctl install` read that file when you omit the tag. Run **Build ARM musl cores** without a tag to initialize the index from the existing core release or build the latest upstream release if needed. The meowctl installer and `self-update` use GitHub’s **Latest** release for meowctl builds.
 

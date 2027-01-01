@@ -76,9 +76,9 @@ jobs:
 
       - name: Set up Zig
         if: matrix.target == 'aarch64-unknown-linux-musl'
-        uses: mlugg/setup-zig@v1
+        uses: mlugg/setup-zig@v2
         with:
-          version: '0.13.0'
+          version: '0.17.1'
 
       - name: Build the ARM64 musl binary
         if: matrix.target == 'aarch64-unknown-linux-musl'
@@ -114,7 +114,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-user
+          sudo apt-get install -y --no-install-recommends qemu-user xz-utils
           case "$TARGET" in
             aarch64-unknown-linux-musl) emulator=qemu-aarch64 ;;
             armv7-unknown-linux-musleabihf) emulator=qemu-arm ;;
@@ -167,15 +167,21 @@ jobs:
           cp LICENSE "dist/$name/"
           cd dist
           tar -czf "$name.tar.gz" "$name"
+          tar -cf - "$name" | xz -6 --check=crc32 -c > "$name.tar.xz"
+          tar -xOzf "$name.tar.gz" "$name/meow" | cmp - "$name/meow"
+          tar -xOJf "$name.tar.xz" "$name/meow" | cmp - "$name/meow"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          sha256sum "$name.tar.xz" > "$name.tar.xz.sha256"
 
-      - name: Store the router archive
+      - name: Store the router archives
         uses: actions/upload-artifact@v4
         with:
           name: router-core-${{ matrix.target }}
           path: |
             dist/*.tar.gz
             dist/*.tar.gz.sha256
+            dist/*.tar.xz
+            dist/*.tar.xz.sha256
           if-no-files-found: error
           overwrite: true
           retention-days: 7
@@ -186,7 +192,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Download both router archives
+      - name: Download the router archives
         uses: actions/download-artifact@v4
         with:
           pattern: router-core-*
@@ -202,9 +208,11 @@ jobs:
           title="meow-rs $UPSTREAM_TAG"
           files=()
           for target in aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf; do
-            archive="meow-$UPSTREAM_TAG-$target.tar.gz"
-            sha256sum -c "$archive.sha256"
-            files+=("$archive" "$archive.sha256")
+            for format in gz xz; do
+              archive="meow-$UPSTREAM_TAG-$target.tar.$format"
+              sha256sum -c "$archive.sha256"
+              files+=("$archive" "$archive.sha256")
+            done
           done
 
           state=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \

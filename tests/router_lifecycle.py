@@ -20,6 +20,10 @@ download() {
 	printf '%s\n' "$1" >> "$TEST_ROOT/downloads"
 	cp "$TEST_ROOT/assets/${1##*/}" "$2"
 }
+tar() {
+	case $1 in *J*) [ "${TEST_NO_XZ:-0}" = 0 ] || return 1 ;; esac
+	command tar "$@"
+}
 boot_enabled() { [ "${TEST_BOOT:-0}" = 1 ]; }
 check_start_conditions() { :; }
 ready() { [ "${TEST_NOT_READY:-0}" = 0 ] && alive; }
@@ -148,7 +152,7 @@ exec sleep 120
         log = self.runtime / 'meow.log'
         self.fail(f'timed out waiting for mock gateway\n{log.read_text()[-1500:] if log.exists() else ""}')
 
-    def make_release(self, version):
+    def make_release(self, version, compression='gz'):
         asset = f'meow-{version}-armv7-unknown-linux-musleabihf'
         binary = self.assets / f'{asset}.meow'
         self.executable(binary, f'''#!/bin/sh
@@ -158,22 +162,22 @@ if [ "${{1:-}}" = --version ]; then
 fi
 exec sleep 120
 ''')
-        archive = self.assets / f'{asset}.tar.gz'
-        with tarfile.open(archive, 'w:gz') as bundle:
+        archive = self.assets / f'{asset}.tar.{compression}'
+        with tarfile.open(archive, f'w:{compression}') as bundle:
             bundle.add(binary, arcname=f'{asset}/meow')
         checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
-        archive.with_suffix('.gz.sha256').write_text(f'{checksum}  {archive.name}\n')
+        archive.with_suffix(f'.{compression}.sha256').write_text(f'{checksum}  {archive.name}\n')
         return checksum
 
     def test_interrupted_core_commit_keeps_previous_archive(self):
         first = self.make_release('v0.32.0')
-        second = self.make_release('v0.32.1')
+        second = self.make_release('v0.32.1', 'xz')
         self.cli('install', 'v0.32.0')
         self.cli('update', 'v0.32.1', TEST_INTERRUPT_RELEASE='1', code=-signal.SIGKILL)
         self.assertIn(first, (self.release / 'current.release').read_text())
         self.assertIn('meow 0.32.0', self.cli('install').stdout)
         self.cli('update', 'v0.32.1')
-        self.assertEqual(list(self.release.glob('*.tar.gz')), [self.release / f'meow-core-{second}.tar.gz'])
+        self.assertEqual(list(self.release.glob('*.tar.*')), [self.release / f'meow-core-{second}.tar.xz'])
         (self.runtime / 'meow').unlink()
         self.assertIn('meow 0.32.1', self.cli('install').stdout)
 
@@ -183,15 +187,39 @@ exec sleep 120
         for command, tag in [('install', 'v0.32.0'), ('update', 'v0.32.1')]:
             with self.subTest(command=command):
                 checksum = self.make_release(tag)
+                self.make_release(tag, 'xz')
                 index.write_text(f'{tag}\n')
                 downloads.write_text('')
-                self.assertIn(f'meow {tag[1:]}', self.cli(command).stdout)
+                self.assertIn(f'meow {tag[1:]}', self.cli(command, TEST_NO_XZ='1').stdout)
                 asset = f'https://github.com/steveqx/meowctl/releases/download/core-{tag}/meow-{tag}-armv7-unknown-linux-musleabihf.tar.gz'
                 self.assertEqual(downloads.read_text().splitlines(), [
                     'https://raw.githubusercontent.com/steveqx/meowctl/meow-rs-index/latest.txt',
                     f'{asset}.sha256', asset,
                 ])
                 self.assertIn(checksum, (self.release / 'current.release').read_text())
+
+    def test_xz_core_replaces_legacy_gzip_cache(self):
+        tag = 'v0.32.1'
+        self.make_release(tag)
+        self.cli('install', tag, TEST_NO_XZ='1')
+        record = self.release / 'current.release'
+        record.write_text(record.read_text().replace('format=gz\n', ''))
+        (self.runtime / 'meow').unlink()
+        self.assertIn('meow 0.32.1', self.cli('install').stdout)
+
+        checksum = self.make_release(tag, 'xz')
+        self.cli('update', tag)
+        self.assertIn('format=xz\n', record.read_text())
+        self.assertEqual(list(self.release.glob('*.tar.*')), [self.release / f'meow-core-{checksum}.tar.xz'])
+
+    def test_core_falls_back_when_xz_archive_is_unavailable(self):
+        tag = 'v0.32.1'
+        checksum = self.make_release(tag)
+        self.make_release(tag, 'xz')
+        next(self.assets.glob('*.tar.xz')).unlink()
+        result = self.cli('install', tag)
+        self.assertIn('XZ download failed; trying gzip', result.stderr)
+        self.assertEqual(list(self.release.glob('*.tar.*')), [self.release / f'meow-core-{checksum}.tar.gz'])
 
     def test_invalid_or_unavailable_core_index_allows_an_explicit_tag(self):
         index = self.assets / 'latest.txt'
@@ -261,7 +289,7 @@ exec sleep 120
         self.assertIn('on br-lan', self.cli('status').stdout)
 
     def test_boot_recreates_runtime_from_disk_once_and_never_respawns(self):
-        self.make_release('v0.32.1')
+        self.make_release('v0.32.1', 'xz')
         self.cli('install', 'v0.32.1')
         self.cli('start', 'redir')
         self.cli('stop')

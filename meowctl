@@ -121,27 +121,46 @@ verify_archive() {
 read_release_record() {
 	release_tag=$(sed -n 's/^version=//p' "$CORE_RELEASE") || return 1
 	release_sha256=$(sed -n 's/^sha256=//p' "$CORE_RELEASE") || return 1
+	release_format=$(sed -n 's/^format=//p' "$CORE_RELEASE") || return 1
+	case $release_format in ''|gz) release_format=gz ;; xz) ;; *) return 1 ;; esac
 	valid_tag "$release_tag" &&
 		printf '%s\n' "$release_sha256" | grep -Eq '^[0-9a-f]{64}$' &&
 		[ "$(printf '%s\n' "$release_tag" | wc -l)" -eq 1 ] &&
 		[ "$(printf '%s\n' "$release_sha256" | wc -l)" -eq 1 ] || return 1
-	CORE_ARCHIVE=$RELEASES/meow-core-$release_sha256.tar.gz
+	CORE_ARCHIVE=$RELEASES/meow-core-$release_sha256.tar.$release_format
 }
 
 prune_core_archives() {
 	local current=$1 archive name
-	for archive in "$RELEASES"/meow-core-*.tar.gz; do
+	for archive in "$RELEASES"/meow-core-*.tar.gz "$RELEASES"/meow-core-*.tar.xz; do
 		[ -f "$archive" ] && [ "$archive" != "$current" ] || continue
 		name=${archive##*/}
-		if printf '%s\n' "$name" | grep -Eq '^meow-core-[0-9a-f]{64}\.tar\.gz$'; then
+		if printf '%s\n' "$name" | grep -Eq '^meow-core-[0-9a-f]{64}\.tar\.(gz|xz)$'; then
 			rm -f "$archive" || say "could not remove old core archive: $archive" >&2
 		fi
 	done
 }
 
+tar_supports_xz() {
+	printf '%s' '/Td6WFoAAAFpIt42AgAhARYAAAB0L+Wj4Cf/AGNdADaZSkWW1vRZFikXgI25cFjLLxguIk6J' \
+		'h1eGp0mAvIY9ydp0DYHRhQAD15ceXN7BEPjluqCAE4gkNmG9Cw+WiGEbBaZPqEXLvmpj3Iyw' \
+		'rYZxTSqyzObvrd76R5gS51wuXyCtgAAA/SMUUwABe4BQAAAA75Zb2D4wDYsCAAAAAAFZWg==' |
+		base64 -d 2>/dev/null | tar -tJf - >/dev/null 2>&1
+}
+
+core_tar() {
+	local operation=$1 archive=$2
+	shift 2
+	case $archive in
+		*.tar.gz) tar "-${operation}zf" "$archive" "$@" ;;
+		*.tar.xz) tar "-${operation}Jf" "$archive" "$@" ;;
+		*) return 1 ;;
+	esac
+}
+
 extract_core_binary() {
 	local archive=$1 member=$2 destination=$3 tag=$4 reported
-	tar -xOzf "$archive" "$member" > "$destination" && chmod 755 "$destination" &&
+	core_tar xO "$archive" "$member" > "$destination" && chmod 755 "$destination" &&
 		reported=$("$destination" --version) || return 1
 	case $reported in
 		"meow ${tag#v}"|"meow $tag") printf '%s\n' "$reported" ;;
@@ -158,7 +177,7 @@ ensure_binary() {
 	[ -s "$CORE_ARCHIVE" ] || die "missing saved core archive: $CORE_ARCHIVE; run update"
 	actual=$(archive_sha256 "$CORE_ARCHIVE") || die "cannot checksum $CORE_ARCHIVE"
 	[ "$actual" = "$release_sha256" ] || die "SHA-256 mismatch for $CORE_ARCHIVE"
-	member=$(tar -tzf "$CORE_ARCHIVE" | grep -E '^meow-v[0-9]+\.[0-9]+\.[0-9]+-[a-z0-9_-]+/meow$') ||
+	member=$(core_tar t "$CORE_ARCHIVE" | grep -E '^meow-v[0-9]+\.[0-9]+\.[0-9]+-[a-z0-9_-]+/meow$') ||
 		die "cannot locate meow in $CORE_ARCHIVE"
 	staged=$(mktemp "$RUN/.meow.XXXXXX") || die 'cannot stage runtime binary'
 	if ! extract_core_binary "$CORE_ARCHIVE" "$member" "$staged" "$release_tag" >/dev/null ||
@@ -169,7 +188,7 @@ ensure_binary() {
 }
 
 install_binary() {
-	local action=$1 tag=$2 arch target asset url reported checksum member archive abandoned
+	local action=$1 tag=$2 arch target name format asset url reported checksum member archive abandoned
 	[ -z "${MEOW_BIN:-}" ] || die 'install and update manage the release archive; unset MEOW_BIN first'
 	for abandoned in "$RELEASES"/.meow-install.??????; do
 		[ ! -d "$abandoned" ] || rm -rf "$abandoned" || die "cannot clear stale core staging: $abandoned"
@@ -203,22 +222,31 @@ install_binary() {
 		tag=${tag#core-}
 		valid_tag "$tag" || die "expected a core release tag such as v0.32.0, got: $tag"
 	fi
-	asset=meow-$tag-$target.tar.gz
-	url=$APP_RELEASES/download/core-$tag/$asset
-	download "$url.sha256" "$download_staging/checksum" || die "cannot download the checksum for $asset"
-	read_archive_checksum "$download_staging/checksum" "$asset"
-	if read_release_record && [ -s "$CORE_ARCHIVE" ] && [ "$release_tag" = "$tag" ] &&
-		grep -Fxq "source=$REPO" "$CORE_RELEASE" &&
-		[ "$release_sha256" = "$checksum" ] && [ "$(archive_sha256 "$CORE_ARCHIVE")" = "$checksum" ]; then
-		ensure_binary
-		prune_core_archives "$CORE_ARCHIVE"
-		say "core-$tag is already installed"
-		return 0
-	fi
-	say "downloading $asset"
-	download "$url" "$download_staging/$asset" || die "cannot download $asset"
+	name=meow-$tag-$target
+	for format in xz gz; do
+		asset=$name.tar.$format
+		url=$APP_RELEASES/download/core-$tag/$asset
+		if [ "$format" = xz ]; then
+			tar_supports_xz && download "$url.sha256" "$download_staging/checksum" 2>/dev/null || continue
+		else
+			download "$url.sha256" "$download_staging/checksum" || die "cannot download the checksum for $asset"
+		fi
+		read_archive_checksum "$download_staging/checksum" "$asset"
+		if read_release_record && [ -s "$CORE_ARCHIVE" ] && [ "$release_tag" = "$tag" ] &&
+			[ "$release_format" = "$format" ] && grep -Fxq "source=$REPO" "$CORE_RELEASE" &&
+			[ "$release_sha256" = "$checksum" ] && [ "$(archive_sha256 "$CORE_ARCHIVE")" = "$checksum" ]; then
+			ensure_binary
+			prune_core_archives "$CORE_ARCHIVE"
+			say "core-$tag is already installed"
+			return 0
+		fi
+		say "downloading $asset"
+		if download "$url" "$download_staging/$asset"; then break; fi
+		[ "$format" = xz ] || die "cannot download $asset"
+		say 'XZ download failed; trying gzip' >&2
+	done
 	verify_archive "$download_staging/$asset" "$asset"
-	member=${asset%.tar.gz}/meow
+	member=$name/meow
 	reported=$(extract_core_binary "$download_staging/$asset" "$member" "$download_staging/meow" "$tag") ||
 		die "cannot unpack a working core from $asset"
 	if alive; then
@@ -227,14 +255,14 @@ install_binary() {
 	if boot_enabled && [ -s "$RECOVERY_CONFIG" ] && { ! alive || ! cmp -s "$ACTIVE" "$RECOVERY_CONFIG"; }; then
 		test_core_config "$download_staging/meow" "$RECOVERY_CONFIG" || die 'new binary could not validate the boot recovery config'
 	fi
-	archive=$RELEASES/meow-core-$checksum.tar.gz
-	cp "$download_staging/$asset" "$install_staging/release.tar.gz" || die "cannot stage the archive in $RELEASES"
-	printf 'version=%s\nsha256=%s\nsource=%s\n' "$tag" "$checksum" "$REPO" > "$install_staging/current.release" ||
+	archive=$RELEASES/meow-core-$checksum.tar.$format
+	cp "$download_staging/$asset" "$install_staging/$asset" || die "cannot stage the archive in $RELEASES"
+	printf 'version=%s\nsha256=%s\nsource=%s\nformat=%s\n' "$tag" "$checksum" "$REPO" "$format" > "$install_staging/current.release" ||
 		die 'cannot stage the release record'
 	[ "$interrupted" = 0 ] || die 'core installation interrupted'
 	rm -f "$BIN" || die 'cannot invalidate the cached runtime binary'
 	# The archive is complete before the record switches to it in one rename.
-	mv -f "$install_staging/release.tar.gz" "$archive" || die "cannot stage $archive"
+	mv -f "$install_staging/$asset" "$archive" || die "cannot stage $archive"
 	mv -f "$install_staging/current.release" "$CORE_RELEASE" || die 'cannot activate the staged core release'
 	prune_core_archives "$archive"
 	mv -f "$download_staging/meow" "$BIN" || die 'release saved; rerun check to unpack its binary'
