@@ -42,7 +42,7 @@ cd /data/meowctl
 ./meowctl boot disable
 ```
 
-`boot enable` registers a `firewall.meowctl` include for the generated `/data/meowctl/boot.sh`. The hook waits in the background for an IPv4 address on the LAN bridge, then makes one attempt per boot using `recovery.yaml` and the cached core. Use `restart` to apply edits to the source config and save a new snapshot. If startup fails, read `/tmp/meowctl/boot.log`. If the core exits after startup, meowctl removes its capture hooks and rules without respawning the core. `boot disable` clears the hook. Use `stop` to stop the current session.
+`boot enable` registers a `firewall.meowctl` include for the generated `/data/meowctl/boot.sh`. The hook waits in the background for an IPv4 address on the LAN bridge, then makes one attempt per boot using `recovery.yaml` and the cached core. fw3 also runs the hook on firewall restarts and reloads. If meow is running and any of its capture hooks, policy rule, or route is missing, the hook removes any remaining gateway rules and adds them again. If another meowctl command is running, the hook waits up to 15 minutes for it to finish. Installations enabled by an earlier release need `boot enable` again to register the reload hook. Use `restart` to apply edits to the source config and save a new snapshot. If startup fails, read `/tmp/meowctl/boot.log`. If the core exits after startup, meowctl removes its capture hooks and rules without respawning the core. `boot disable` clears the hook. Use `stop` to stop the current session.
 
 ### Install from local files
 

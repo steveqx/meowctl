@@ -16,7 +16,7 @@
 - **Startup readiness** checks for listener and routing conflicts, then waits for meow’s listeners before attaching capture hooks.
 - **Safe restart** validates edits before stopping meow, keeps the current routing mode, and attempts rollback if the new start fails.
 - **Recovery snapshot** records the config and mode after a successful start for use at reboot.
-- **Opt-in boot startup** makes one background attempt from `recovery.yaml` and the saved core after the LAN gets an IPv4 address.
+- **Opt-in boot startup** makes one background attempt from `recovery.yaml` and the saved core after the LAN gets an IPv4 address, and restores the gateway rules after firewall reloads.
 - **Crash cleanup** removes every rule, chain, and route meowctl owns when the core exits, without respawning it.
 - **Diagnostics** report the running mode, core version, uptime, ports, marks, routing numbers, boot setting, and pending config edits with `status`, show or follow core logs, and record boot diagnostics separately.
 - **Verified bootstrap** installs meowctl and its templates from GitHub or a local bundle and seeds the example only when no editable config exists.

@@ -452,7 +452,14 @@ lock() {
 	[ ! -L "$RUN" ] && mkdir -p "$RUN" && [ "$(stat -c '%u:%a' "$RUN")" = 0:700 ] ||
 		die "runtime directory must be owned by root and mode 0700: $RUN"
 	exec 9>> "$RUN/command.lock" || die 'cannot open the meowctl command lock'
-	flock -n 9 || die 'cannot lock meowctl; check for another command'
+	if [ "${1:-}" = --boot ]; then
+		# fw3 can rerun the boot hook while another command holds the lock, so wait
+		# longer than the 600-second download limit and log the outcome.
+		exec >> "$RUN/boot.log" 2>&1
+		flock -w 900 9 || die 'timed out waiting for another meowctl command'
+	else
+		flock -n 9 || die 'cannot lock meowctl; check for another command'
+	fi
 	trap cleanup_lock EXIT
 	trap 'interrupted=1' HUP INT TERM
 }
@@ -471,7 +478,8 @@ boot_registered() {
 boot_enabled() {
 	boot_registered && [ -f "$BOOT_SCRIPT" ] && [ -x "$BOOT_SCRIPT" ] &&
 		[ "$(uci -q get "$BOOT_INCLUDE.type")" = script ] &&
-		[ "$(uci -q get "$BOOT_INCLUDE.enabled")" = 1 ]
+		[ "$(uci -q get "$BOOT_INCLUDE.enabled")" = 1 ] &&
+		[ "$(uci -q get "$BOOT_INCLUDE.reload")" = 1 ]
 }
 
 check_boot_config() {
@@ -498,11 +506,13 @@ boot_enable() {
 	if ! boot_enabled; then
 		if ! uci set "$BOOT_INCLUDE=include" || ! uci set "$BOOT_INCLUDE.type=script" ||
 			! uci set "$BOOT_INCLUDE.path=$BOOT_SCRIPT" || ! uci set "$BOOT_INCLUDE.enabled=1" ||
-			! uci commit firewall; then
+			! uci set "$BOOT_INCLUDE.reload=1" || ! uci commit firewall; then
 			uci -q revert "$BOOT_INCLUDE"
 			die 'cannot register the boot hook'
 		fi
 	fi
+	# This boot is already past startup, so a later firewall reload only repairs a running gateway.
+	: > "$RUN/boot.attempted" || die 'cannot record the boot attempt'
 	say 'startup at reboot enabled'
 }
 
@@ -959,10 +969,11 @@ start_mode() {
 run_boot() {
 	local elapsed=0
 	boot_enabled || return 0
-	lock
+	lock --boot
 	boot_enabled || return 0
+	# fw3 also runs the hook on firewall reloads, which can drop the gateway rules.
+	if alive; then repair_firewall; return; fi
 	[ ! -e "$RUN/boot.attempted" ] || return 0
-	exec >> "$RUN/boot.log" 2>&1
 	: > "$RUN/boot.attempted" || die 'cannot record the boot attempt'
 	if session_state_exists; then return 0; fi
 	[ -s "$RECOVERY_CONFIG" ] || die 'no recovery snapshot; start meow manually first'
@@ -975,6 +986,21 @@ run_boot() {
 	validate_config "$RECOVERY_CONFIG"
 	[ "$interrupted" = 0 ] || die 'boot startup interrupted'
 	start_session "$RECOVERY_CONFIG"
+}
+
+repair_firewall() {
+	read_session_header || die 'cannot read the running session header'
+	! capture_present || return 0
+	say "gateway rules missing; restoring $mode rules on $LAN"
+	with_session_lock reapply_firewall || die 'could not restore the gateway rules'
+}
+
+reapply_firewall() {
+	# A core that exited has already had its rules removed.
+	alive || return 0
+	remove_firewall && configure_firewall && return 0
+	remove_firewall
+	return 1
 }
 
 restart_session() {

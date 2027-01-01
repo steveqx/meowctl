@@ -280,6 +280,25 @@ exec sleep 120
         self.assertEqual(previous, active.read_bytes())
         self.assertIn('on br-lan', self.cli('status').stdout)
 
+    def test_firewall_reload_restores_missing_rules(self):
+        self.cli('start', 'tproxy', MEOW_BIN=str(self.core))
+        for hook in self.root.glob('network.*'):
+            hook.unlink()
+        self.cli('status', code=1)
+        # The hook waits for a command that holds the lock instead of giving up.
+        check = subprocess.Popen(['sh', self.launcher, 'check', 'tproxy'], stdout=subprocess.DEVNULL,
+                                 env={**self.env, 'MEOW_BIN': str(self.core), 'TEST_HOLD_COMMAND': '1'})
+        self.wait_for(lambda: (self.root / 'command-held').exists())
+        boot = subprocess.Popen(['sh', self.launcher, '--boot'],
+                                env={**self.env, 'MEOW_BIN': str(self.core), 'TEST_BOOT': '1'})
+        time.sleep(0.5)
+        self.assertIsNone(boot.poll())
+        (self.root / 'release-command').touch()
+        self.assertEqual(check.wait(timeout=10), 0)
+        self.assertEqual(boot.wait(timeout=10), 0)
+        self.assertIn('restoring tproxy rules on br-lan', (self.runtime / 'boot.log').read_text())
+        self.assertIn('tproxy on br-lan', self.cli('status').stdout)
+
     def test_boot_recreates_runtime_from_disk_once_and_never_respawns(self):
         self.make_release('v0.32.1', 'xz')
         self.cli('install', 'v0.32.1')
