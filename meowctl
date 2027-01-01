@@ -392,7 +392,9 @@ read_config_header() {
 	else
 		[ "$proxy_port" -gt 0 ] && [ "$proxy_port" -le 65535 ] && [ "$proxy_port" -ne "$dns_port" ] &&
 			[ "$device" = '-' ] && [ "$address" = '-' ]
-	fi
+	fi || return 1
+	dns_hex=$(printf '%04X' "$dns_port")
+	proxy_hex=$(printf '%04X' "$proxy_port")
 }
 
 read_session_header() {
@@ -641,26 +643,31 @@ routes() {
 	fi
 }
 
-check_ports() {
-	local dns_hex proxy_hex conflict
-	dns_hex=$(printf '%04X' "$dns_port")
-	proxy_hex=$(printf '%04X' "$proxy_port")
+# Print "tcp|udp dns|proxy <hex address>" for each listener on a gateway port,
+# limited to the given socket inodes if any.
+port_sockets() {
+	local filter=$# inodes=${1-}
 	set -- /proc/net/tcp /proc/net/udp
 	[ ! -r /proc/net/tcp6 ] || set -- "$@" /proc/net/tcp6
 	[ ! -r /proc/net/udp6 ] || set -- "$@" /proc/net/udp6
-	conflict=$(awk -v dns="$dns_hex" -v proxy="$proxy_hex" -v mode="$mode" '
-		FNR>1 {
-			tcp=(FILENAME ~ /tcp6?$/)
-			if (tcp && $4!="0A") next
+	awk -v dns="$dns_hex" -v proxy="$proxy_hex" -v filter="$filter" -v inodes="$inodes" '
+		BEGIN { n=split(inodes, items); for (i=1; i<=n; i++) owned[items[i]]=1 }
+		FNR>1 && (!filter || ($10 in owned)) {
+			protocol=(FILENAME ~ /tcp6?$/) ? "tcp" : "udp"
+			if (protocol=="tcp" && $4!="0A") next
 			split($2, address, ":")
-			if (address[2]==dns) print (tcp ? "TCP" : "UDP"), "dns"
-			if (mode!="tun" && address[2]==proxy && (tcp || mode=="tproxy"))
-				print (tcp ? "TCP" : "UDP"), "proxy"
+			if (address[2]==dns) print protocol, "dns", address[1]
+			if (address[2]==proxy) print protocol, "proxy", address[1]
 		}
-	' "$@") || die 'cannot inspect listener ports'
-	case $conflict in
-		*' dns'*) die "DNS port $dns_port is already in use" ;;
-		*' proxy'*) die "proxy port $proxy_port is already in use" ;;
+	' "$@"
+}
+
+check_ports() {
+	local sockets
+	sockets=$(port_sockets) || die 'cannot inspect listener ports'
+	case $sockets in *dns*) die "DNS port $dns_port is already in use" ;; esac
+	case $mode:$sockets in
+		redir:*'tcp proxy'*|tproxy:*proxy*) die "proxy port $proxy_port is already in use" ;;
 	esac
 }
 
@@ -710,21 +717,17 @@ terminate() {
 }
 
 ready() {
-	local inodes dns proxy
+	local inodes sockets socket
 	alive || return 1
 	inodes=$(ls -l "/proc/$pid/fd" 2>/dev/null | sed -n 's/.*socket:\[\([0-9]*\)\]$/\1/p')
-	dns=$(printf '%04X' "$dns_port")
-	proxy=$(printf '%04X' "$proxy_port")
-	awk -v dns="$dns" -v proxy="$proxy" -v mode="$mode" -v inodes="$inodes" '
-		BEGIN { n=split(inodes, items); for (i=1; i<=n; i++) owned[items[i]]=1 }
-		FNR>1 && ($10 in owned) {
-			tcp=FILENAME=="/proc/net/tcp"
-			if (tcp && $4!="0A") next
-			if ($2=="00000000:" dns) { if (tcp) dns_tcp=1; else dns_udp=1 }
-			if ($2=="00000000:" proxy) { if (tcp) proxy_tcp=1; else proxy_udp=1 }
-		}
-		END { exit !(dns_tcp && dns_udp && (mode=="tun" || (proxy_tcp && (mode!="tproxy" || proxy_udp)))) }
-	' /proc/net/tcp /proc/net/udp || return 1
+	sockets=$(port_sockets "$inodes") || return 1
+	# Capture redirects to meow's IPv4 wildcard listeners.
+	set -- 'tcp dns' 'udp dns'
+	[ "$mode" = tun ] || set -- "$@" 'tcp proxy'
+	[ "$mode" != tproxy ] || set -- "$@" 'udp proxy'
+	for socket in "$@"; do
+		printf '%s\n' "$sockets" | grep -Fxq "$socket 00000000" || return 1
+	done
 	[ "$mode" != tun ] || ip -4 addr show dev "$device" | grep -Fq "inet $address "
 }
 
