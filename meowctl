@@ -27,7 +27,6 @@ WAIT=${MEOW_WAIT:-60}
 RELEASE_PROXY=${RELEASE_PROXY-https://v4.gh-proxy.org/}
 INGRESS_MARK=1151
 DEFAULT_OUTBOUND_MARK=1152
-DNS_PORT=1153
 CAPTURE_TABLE=115
 CAPTURE_PREF=1150
 NAT=MEOW_GW_NAT
@@ -271,10 +270,9 @@ install_binary() {
 }
 
 render_mode() {
-	local selected=$1 output=$2 overlay
-	overlay=$(cat "$APP/templates/$selected.yaml.in") || return 1
-	printf '%s\n' "$overlay" | awk -v selected="$selected" -v default_mark="$DEFAULT_OUTBOUND_MARK" \
-		-v dns="$DNS_PORT" -v template_tag="$TEMPLATE_TAG" -v header_tag="$HEADER_TAG" '
+	local selected=$1 output=$2
+	awk -v selected="$selected" -v default_mark="$DEFAULT_OUTBOUND_MARK" \
+		-v template_tag="$TEMPLATE_TAG" -v header_tag="$HEADER_TAG" '
 		function fail(message) {
 			print FILENAME ": " message > "/dev/stderr"
 			failed=1
@@ -313,10 +311,19 @@ render_mode() {
 					if (existing_listeners++ || $0 !~ /^listeners: *(#.*)?$/) fail("use a block listeners sequence")
 				}
 			}
-			if (section=="dns" && $0 ~ /^  (enable|listen):/) fail("the DNS marker sets enable and listen")
-			if ($0=="  # @gateway-dns@") {
-				if (section!="dns" || dns_seen++) fail("put one DNS marker under dns:")
-				dns_line=NR
+			if (section=="dns" && $0 ~ /^  (enable|listen):/) {
+				value=$0; sub(/^  [a-z]+:[[:blank:]]*/, "", value)
+				sub(/([[:blank:]]+#.*|[[:blank:]]+)$/, "", value)
+				if ($0 ~ /^  enable:/) {
+					if (dns_enabled++ || value!="true") fail("set dns.enable to true once")
+				} else {
+					if (dns_listen++) fail("set dns.listen once")
+					if (value ~ /^".*"$/ || value ~ /^\047.*\047$/) value=substr(value, 2, length(value)-2)
+					if (value !~ /^0[.]0[.]0[.]0:[0-9]+$/) fail("set dns.listen to 0.0.0.0:<port>")
+					split(value, address_parts, ":")
+					dns_port=address_parts[2]+0
+					if (dns_port<1 || dns_port>65535) fail("dns.listen port must be between 1 and 65535")
+				}
 			}
 			if ($0=="# @gateway-listener@" || $0=="  # @gateway-listener@") {
 				if (listener_seen++) fail("use one listener marker")
@@ -339,23 +346,23 @@ render_mode() {
 				if (selected=="tproxy" && (managed["    firewall: false"]!=1 ||
 				    managed["    udp: true"]!=1 || managed["    transparent: true"]!=1)) fail("missing managed TPROXY settings")
 			}
-			if (!dns_seen || !listener_seen || existing_listeners!=append_listener)
-				fail("missing template markers or mismatched listeners marker; see config.yaml")
+			if (!dns_enabled || !dns_listen)
+				fail("set dns.enable to true and dns.listen to 0.0.0.0:<port>")
+			if (dns_port==proxy) fail("dns.listen port conflicts with the " selected " listener port")
+			if (!listener_seen || existing_listeners!=append_listener)
+				fail("missing or mismatched listeners marker; see config.yaml")
 			if (!mark_seen) mark=default_mark
-			print "#", header_tag, selected, proxy, dns, mark, device, address
+			print "#", header_tag, selected, proxy, dns_port, mark, device, address
 			if (!mark_seen) print "routing-mark: " mark
 			for (i=1; i<=NR; i++) {
 				if (!(i in base)) continue
-				if (i==dns_line) {
-					print "  enable: true"
-					print "  listen: 0.0.0.0:" dns
-				} else if (i==listener_line) {
+				if (i==listener_line) {
 					if (!append_listener) print "listeners:"
 					for (j=1; j<=fragment_count; j++) print fragment[j]
 				} else print base[i]
 			}
 		}
-	' - "$CONFIG" > "$output"
+	' "$APP/templates/$selected.yaml.in" "$CONFIG" > "$output"
 }
 
 default_mode() {
@@ -1103,13 +1110,11 @@ status() {
 	fi
 	version=$("/proc/$pid/exe" --version 2>/dev/null) || version=unknown
 	status_line core "$version"
-	if [ "$mode" = redir ]; then
-		ports="dns $dns_port, redir $proxy_port"
-	elif [ "$mode" = tproxy ]; then
-		ports="dns $dns_port, tproxy $proxy_port"
-	else
-		ports="dns $dns_port"
+	ports="dns $dns_port"
+	if [ "$mode" = tun ]; then
 		status_line tun "$device $address"
+	else
+		ports="$ports, $mode $proxy_port"
 	fi
 	status_line ports "$ports"
 	if [ "$mode" = redir ]; then

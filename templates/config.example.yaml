@@ -23,7 +23,8 @@ sniffer:
       ports: [443, 8443]
 
 dns:
-  # @gateway-dns@
+  enable: true
+  listen: 0.0.0.0:1153
   enhanced-mode: fake-ip
   fake-ip-filter-mode: whitelist
   fake-ip-filter: ['rule-set:gfw']

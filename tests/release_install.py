@@ -127,18 +127,21 @@ cp "$TEST_RELEASES/$source" "$output"
         marker = '# @gateway-listener@'
         custom_listener = '  - name: custom\n    type: redir\n    listen: 127.0.0.1\n    port: 8118\n'
         layouts = {
-            'standalone marker': marker,
-            'existing listeners': f'listeners:\n  {marker}\n{custom_listener.rstrip()}',
+            'standalone marker': (marker, 1153),
+            'existing listeners': (f'listeners:\n  {marker}\n{custom_listener.rstrip()}', 15353),
         }
-        for layout, replacement in layouts.items():
-            self.config.write_text(config.replace(marker, replacement, 1))
+        for layout, (replacement, dns_port) in layouts.items():
+            updated = config.replace(marker, replacement, 1)
+            self.config.write_text(updated.replace('0.0.0.0:1153', f'0.0.0.0:{dns_port}', 1))
             for mode in ('redir', 'tproxy', 'tun'):
                 with self.subTest(layout=layout, mode=mode):
                     rendered = self.core / f'{mode}.yaml'
                     self.run_shell(self.launcher, '--check-update', mode, rendered)
                     text = rendered.read_text()
-                    self.assertEqual(text.splitlines()[0].split()[2], mode)
-                    self.assertIn('  listen: 0.0.0.0:1153\n', text)
+                    header = text.splitlines()[0].split()
+                    self.assertEqual(header[2], mode)
+                    self.assertEqual(header[4], str(dns_port))
+                    self.assertIn(f'dns:\n  enable: true\n  listen: 0.0.0.0:{dns_port}\n', text)
                     self.assertEqual(text.splitlines().count('listeners:'), 1)
                     self.assertIn(f'listeners:\n  - name: gateway\n    type: {mode}\n', text)
                     self.assertIn('  - MATCH,DIRECT\n', text)
@@ -150,6 +153,22 @@ cp "$TEST_RELEASES/$source" "$output"
                         self.assertIn('    mtu: 1500\n    udp-timeout: 60\n', text)
                     if layout == 'existing listeners':
                         self.assertIn(custom_listener, text)
+
+    def test_renderer_rejects_incompatible_dns_settings(self):
+        self.run_shell(self.latest / 'install.sh', self.latest / 'meowctl.tar.gz')
+        config = self.config.read_text()
+        for original, replacement, error in (
+            ('listen: 0.0.0.0:1153', 'listen: 127.0.0.1:1153', 'set dns.listen to 0.0.0.0:<port>'),
+            ('listen: 0.0.0.0:1153', 'listen: 0.0.0.0:0', 'dns.listen port must be between 1 and 65535'),
+            ('listen: 0.0.0.0:1153', 'listen: 0.0.0.0:65536', 'dns.listen port must be between 1 and 65535'),
+            ('listen: 0.0.0.0:1153', 'listen: 0.0.0.0:1155', 'dns.listen port conflicts with the tproxy listener port'),
+            ('  listen: 0.0.0.0:1153\n', '', 'set dns.enable to true and dns.listen to 0.0.0.0:<port>'),
+            ('dns:\n  enable: true', 'dns:\n  enable: false', 'set dns.enable to true'),
+        ):
+            with self.subTest(replacement=replacement):
+                self.config.write_text(config.replace(original, replacement, 1))
+                result = self.run_shell(self.launcher, '--check-update', 'tproxy', self.core / 'check.yaml', code=1)
+                self.assertIn(error, result.stderr)
 
     def test_bootstrap_rejects_corrupt_bundle_before_installing(self):
         archive = self.remote / self.version / 'meowctl.tar.gz'
@@ -166,6 +185,7 @@ cp "$TEST_RELEASES/$source" "$output"
         snapshot = self.installation / 'recovery.yaml'
         self.run_shell(self.launcher, '--check-update', 'redir', snapshot)
         recovery = snapshot.read_bytes()
+        self.assertIn(b'dns:\n  enable: true\n  listen: 0.0.0.0:1153\n', recovery)
         old_template = self.installation / 'templates' / 'previous-only.yaml'
         old_template.write_text('# older template\n')
         self.assertIn(f'updated meowctl to {self.version}', self.run_shell(self.launcher, 'self-update').stdout)
