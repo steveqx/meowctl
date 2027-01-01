@@ -84,7 +84,7 @@ The example uses `gfw.mrs` for both selective fake-IP DNS and the `PROXY` route.
 
 The custom core supports `tls://` for DoT and `https://` for DoH over HTTP/1.1 in `dns.nameserver`.
 
-The default bridge is `br-lan`. Set `MEOW_LAN_IF` to use another bridge. REDIRECT listens on TCP `1154`, and TPROXY uses TCP and UDP `1155`. Leave policy table `115`, priority `1150`, and ingress mark `1151` available. The default outbound mark is `1152`. Generic capture skips router-originated traffic and private or multicast destinations. LAN queries to port 53 are redirected, including queries addressed to the router. IPv6 and encrypted DNS are outside the plain DNS redirect.
+The default bridge is `br-lan`. Set `MEOW_LAN_IF` to use another bridge. REDIRECT listens on TCP `1154`, and TPROXY uses TCP and UDP `1155`. Leave policy table `115`, priority `1150`, and ingress mark `1151` available. Meowctl loads its `MEOW_GW_*` iptables chains with one `iptables-restore --noflush` commit per table. `stop` removes those chains, the jumps into them, the priority `1150` rule, and every route in table `115`. The default outbound mark is `1152`. Generic capture skips router-originated traffic and private or multicast destinations. LAN queries to port 53 are redirected, including queries addressed to the router. IPv6 and encrypted DNS are outside the plain DNS redirect.
 
 The binary, previews, logs, and session state share `/tmp/meowctl/`. Meow reads the generated `/data/meowctl/core/config.yaml` and uses `/data/meowctl/core` as its `-d` data directory. Its process working directory is inherited from the caller. Keep persistent edits in `/data/meowctl/config.yaml`. On a manual start, meowctl writes the rendered config to flash only when its contents change.
 

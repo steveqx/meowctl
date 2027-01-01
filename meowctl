@@ -29,13 +29,14 @@ INGRESS_MARK=1151
 DEFAULT_OUTBOUND_MARK=1152
 CAPTURE_TABLE=115
 CAPTURE_PREF=1150
+CAPTURE_RULE="^$CAPTURE_PREF:.* lookup $CAPTURE_TABLE( |\$)"
 NAT=MEOW_GW_NAT
 MANGLE=MEOW_GW_ROUTE
+FILTER=MEOW_GW_FORWARD
 ACTIVE=$DATA/config.yaml
 RENDERED=$RUN/rendered
 PROCESS_STATE=$RUN/process.state
 SESSION_HEADER=$RUN/session.header
-JOURNAL=$RUN/network.journal
 LOG=$RUN/meow.log
 TEMPLATE_TAG=meowctl-template-v1
 HEADER_TAG=meowctl-v1
@@ -664,18 +665,14 @@ check_ports() {
 }
 
 check_start_conditions() {
-	local table rules
+	local rules
 	[ "$(cat /proc/sys/net/ipv4/ip_forward)" = 1 ] || die 'IPv4 forwarding must already be enabled'
 	check_ports
 	if command -v nft >/dev/null && nft list table inet fw4 >/dev/null 2>&1; then
 		die 'active nftables fw4 firewall; this launcher targets iptables-based OpenWrt'
 	fi
-	for table in mangle nat filter; do
-		rules=$(ipt -t "$table" -S) || die "cannot inspect $table rules"
-		if printf '%s\n' "$rules" | grep -Eq '^-N MEOW_GW_(NAT|ROUTE)$'; then
-			die "gateway chain already exists in the $table table"
-		fi
-	done
+	# No session is running, so any gateway chains are leftovers from an earlier one.
+	remove_chains || die 'cannot remove leftover gateway chains'
 	[ "$mode" != redir ] || return 0
 	rules=$(ip -4 rule show) || die 'cannot read IPv4 policy rules'
 	if printf '%s\n' "$rules" | grep -q "^$CAPTURE_PREF:"; then
@@ -731,146 +728,103 @@ ready() {
 	[ "$mode" != tun ] || ip -4 addr show dev "$device" | grep -Fq "inet $address "
 }
 
-change_rule() {
-	local verb=$1 table=$2 chain=$3 rc=0 target rules
-	shift 3
-	case $verb in
-		add) ipt -t "$table" -I "$chain" "$@"; return ;;
-		check) ipt -t "$table" -C "$chain" "$@"; return ;;
-	esac
-	ipt -t "$table" -C "$chain" "$@" >/dev/null 2>&1 || rc=$?
-	case $rc in
-		0) [ "$verb" = del ] && ipt -t "$table" -D "$chain" "$@" ;;
-		1) ipt -t "$table" -S "$chain" >/dev/null ;;
-		*)
-			# A firewall reload can remove the jump target along with its rule.
-			[ "$verb" = del ] && [ "$chain" = PREROUTING ] || return "$rc"
-			case $table in nat) target=$NAT ;; mangle) target=$MANGLE ;; *) return "$rc" ;; esac
-			rules=$(ipt -t "$table" -S) || return "$rc"
-			! printf '%s\n' "$rules" | grep -Fxq -- "-N $target" ;;
-	esac
-}
-
-change_chain() {
-	local verb=$1 table=$2 chain=$3 rules
-	if [ "$verb" = add ]; then
-		ipt -t "$table" -N "$chain"
-	else
-		rules=$(ipt -t "$table" -S) || return 1
-		printf '%s\n' "$rules" | grep -Fxq -- "-N $chain" || return 0
-		ipt -t "$table" -F "$chain" && ipt -t "$table" -X "$chain"
-	fi
-}
-
-change_route() {
-	local verb=$1 result
-	if [ "$mode" = tun ]; then
-		set -- default dev "$device"
-	else
-		set -- local default dev lo
-	fi
-	if [ "$verb" = del ]; then
-		result=0
-		route_present || result=$?
-		case $result in 0) ;; 1) return 0 ;; *) return 1 ;; esac
-	fi
-	ip -4 route "$verb" "$@" table "$CAPTURE_TABLE"
-}
-
-route_present() {
+capture_present() {
 	local output
-	output=$(routes) || return 2
+	ipt -t nat -C PREROUTING -i "$LAN" -j "$NAT" 2>/dev/null || return 1
+	[ "$mode" != redir ] || return 0
+	ipt -t mangle -C PREROUTING -i "$LAN" -j "$MANGLE" 2>/dev/null || return 1
+	if [ "$mode" = tun ]; then ipt -t filter -C FORWARD -j "$FILTER" 2>/dev/null || return 1; fi
+	output=$(ip -4 rule show) && printf '%s\n' "$output" | grep -Eq "$CAPTURE_RULE" &&
+		output=$(routes) || return 1
 	if [ "$mode" = tun ]; then
-		printf '%s\n' "$output" | grep -Eq "^default dev $device( |$)"
+		printf '%s\n' "$output" | grep -Eq "^default dev $device( |\$)"
 	else
 		printf '%s\n' "$output" | grep -Eq '^local (default|0\.0\.0\.0/0) dev lo( |$)'
 	fi
 }
 
-change_policy() {
-	local verb=$1 output
-	if [ "$verb" = del ]; then
-		output=$(ip -4 rule show) || return 1
-		printf '%s\n' "$output" | grep -q "^$CAPTURE_PREF:" || return 0
-		ip -4 rule del pref "$CAPTURE_PREF"
-	else
-		ip -4 rule add pref "$CAPTURE_PREF" iif "$LAN" fwmark "$INGRESS_MARK" lookup "$CAPTURE_TABLE"
+bypass_rules() {
+	local net
+	printf '%s\n' "-A $1 -m addrtype --dst-type LOCAL -j RETURN"
+	for net in $EXCLUDE; do printf '%s\n' "-A $1 -d $net -j RETURN"; done
+}
+
+# iptables-restore input for every rule meowctl owns, one atomic commit per table.
+firewall_rules() {
+	local proto
+	printf '%s\n' '*nat' ":$NAT - [0:0]" "-A $NAT -m mark --mark $outbound_mark -j RETURN" \
+		"-A $NAT -m addrtype --dst-type BROADCAST,MULTICAST -j RETURN"
+	for proto in udp tcp; do printf '%s\n' "-A $NAT -p $proto --dport 53 -j REDIRECT --to-ports $dns_port"; done
+	if [ "$mode" = redir ]; then
+		bypass_rules "$NAT"
+		printf '%s\n' "-A $NAT -p tcp -j REDIRECT --to-ports $proxy_port"
 	fi
-}
-
-change_network_step() {
-	local verb=$1 item=$2
-	case $item in
-		nat-chain) change_chain "$verb" nat "$NAT" ;;
-		mangle-chain) change_chain "$verb" mangle "$MANGLE" ;;
-		nat-prerouting-hook) change_rule "$verb" nat PREROUTING -i "$LAN" -j "$NAT" ;;
-		mangle-prerouting-hook) change_rule "$verb" mangle PREROUTING -i "$LAN" -j "$MANGLE" ;;
-		capture-route) change_route "$verb" ;;
-		capture-table-rule) change_policy "$verb" ;;
-		lan-to-tun-forward) change_rule "$verb" filter FORWARD -i "$LAN" -o "$device" -m mark --mark "$INGRESS_MARK" -j ACCEPT ;;
-		tun-to-lan-forward) change_rule "$verb" filter FORWARD -i "$device" -o "$LAN" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT ;;
-		*) return 1 ;;
-	esac
-}
-
-add_network_step() {
-	[ "$interrupted" = 0 ] || return 1
-	case $1 in
-		*-prerouting-hook|*-forward)
-			change_network_step absent "$1" || { say "cannot reserve $1" >&2; return 1; } ;;
-	esac
-	# Record intent first, so stop can undo an interrupted operation.
-	{ printf '%s\n' "$1" && cat "$JOURNAL"; } > "$JOURNAL.next" &&
-		mv -f "$JOURNAL.next" "$JOURNAL" && [ "$interrupted" = 0 ] && change_network_step add "$1"
-}
-
-bypass() {
-	local table=$1 chain=$2 net
-	ipt -t "$table" -A "$chain" -m addrtype --dst-type LOCAL -j RETURN || return 1
-	for net in $EXCLUDE; do
-		ipt -t "$table" -A "$chain" -d "$net" -j RETURN || return 1
-	done
-}
-
-prepare_nat() {
-	local proto
-	add_network_step nat-chain || return 1
-	ipt -t nat -A "$NAT" -m mark --mark "$outbound_mark" -j RETURN || return 1
-	ipt -t nat -A "$NAT" -m addrtype --dst-type BROADCAST,MULTICAST -j RETURN || return 1
+	printf '%s\n' "-I PREROUTING -i $LAN -j $NAT" COMMIT
+	[ "$mode" != redir ] || return 0
+	printf '%s\n' '*mangle' ":$MANGLE - [0:0]" "-A $MANGLE -m mark --mark $outbound_mark -j RETURN"
+	bypass_rules "$MANGLE"
 	for proto in udp tcp; do
-		ipt -t nat -A "$NAT" -p "$proto" --dport 53 -j REDIRECT --to-ports "$dns_port" || return 1
-	done
-	[ "$mode" = redir ] || return 0
-	bypass nat "$NAT" && ipt -t nat -A "$NAT" -p tcp -j REDIRECT --to-ports "$proxy_port"
-}
-
-prepare_policy() {
-	local proto
-	add_network_step mangle-chain || return 1
-	ipt -t mangle -A "$MANGLE" -m mark --mark "$outbound_mark" -j RETURN || return 1
-	bypass mangle "$MANGLE" || return 1
-	for proto in udp tcp; do
-		# Leave plain DNS for the later NAT hook, including queries to public resolvers.
-		ipt -t mangle -A "$MANGLE" -p "$proto" --dport 53 -j RETURN || return 1
+		# Leave plain DNS for the NAT chain, including queries to public resolvers.
+		printf '%s\n' "-A $MANGLE -p $proto --dport 53 -j RETURN"
 		if [ "$mode" = tproxy ]; then
-			ipt -t mangle -A "$MANGLE" -p "$proto" -j TPROXY --on-port "$proxy_port" --tproxy-mark "$INGRESS_MARK/0xffffffff" || return 1
+			printf '%s\n' "-A $MANGLE -p $proto -j TPROXY --on-port $proxy_port --tproxy-mark $INGRESS_MARK/0xffffffff"
 		else
-			ipt -t mangle -A "$MANGLE" -p "$proto" -j MARK --set-mark "$INGRESS_MARK" || return 1
+			printf '%s\n' "-A $MANGLE -p $proto -j MARK --set-mark $INGRESS_MARK"
 		fi
 	done
-	add_network_step capture-route || return 1
-	if [ "$mode" = tun ]; then
-		printf '2\n' > "/proc/sys/net/ipv4/conf/$device/rp_filter" || return 1
-		add_network_step lan-to-tun-forward && add_network_step tun-to-lan-forward || return 1
-	fi
-	add_network_step capture-table-rule
+	printf '%s\n' "-I PREROUTING -i $LAN -j $MANGLE" COMMIT
+	[ "$mode" = tun ] || return 0
+	printf '%s\n' '*filter' ":$FILTER - [0:0]" \
+		"-A $FILTER -i $LAN -o $device -m mark --mark $INGRESS_MARK -j ACCEPT" \
+		"-A $FILTER -i $device -o $LAN -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT" \
+		"-I FORWARD -j $FILTER" COMMIT
 }
 
 configure_firewall() {
-	prepare_nat || return 1
-	if [ "$mode" != redir ]; then prepare_policy || return 1; fi
-	add_network_step nat-prerouting-hook || return 1
-	[ "$mode" = redir ] || add_network_step mangle-prerouting-hook
+	if [ "$mode" = tun ]; then
+		ip -4 route add default dev "$device" table "$CAPTURE_TABLE" &&
+			printf '2\n' > "/proc/sys/net/ipv4/conf/$device/rp_filter" || return 1
+	elif [ "$mode" = tproxy ]; then
+		ip -4 route add local default dev lo table "$CAPTURE_TABLE" || return 1
+	fi
+	if [ "$mode" != redir ]; then
+		ip -4 rule add pref "$CAPTURE_PREF" iif "$LAN" fwmark "$INGRESS_MARK" lookup "$CAPTURE_TABLE" || return 1
+	fi
+	[ "$interrupted" = 0 ] && firewall_rules | iptables-restore -w 3 --noflush
+}
+
+# Remove every MEOW_GW_* chain and every jump to one.
+remove_chains() {
+	local table rules
+	for table in nat mangle filter; do
+		rules=$(ipt -t "$table" -S) || return 1
+		rules=$(printf '%s\n' "$rules" | awk -v table="$table" '
+			$1=="-A" && $(NF-1)=="-j" && $NF ~ /^MEOW_GW_/ { $1="-D"; jumps[++jump_count]=$0 }
+			$1=="-N" && $2 ~ /^MEOW_GW_/ { chains[++chain_count]=$2 }
+			END {
+				if (!jump_count && !chain_count) exit
+				print "*" table
+				for (i=1; i<=jump_count; i++) print jumps[i]
+				for (i=1; i<=chain_count; i++) print "-F " chains[i]
+				for (i=1; i<=chain_count; i++) print "-X " chains[i]
+				print "COMMIT"
+			}
+		')
+		[ -z "$rules" ] || printf '%s\n' "$rules" | iptables-restore -w 3 --noflush || return 1
+	done
+}
+
+# Remove every chain, jump, policy rule, and route that meowctl owns, whatever state it is in.
+remove_firewall() {
+	local rules
+	remove_chains || return 1
+	while :; do
+		rules=$(ip -4 rule show) || return 1
+		printf '%s\n' "$rules" | grep -Eq "$CAPTURE_RULE" || break
+		ip -4 rule del pref "$CAPTURE_PREF" lookup "$CAPTURE_TABLE" || return 1
+	done
+	rules=$(routes) || return 1
+	[ -z "$rules" ] || ip -4 route flush table "$CAPTURE_TABLE"
 }
 
 stop_session() {
@@ -878,24 +832,10 @@ stop_session() {
 }
 
 stop_gateway() {
-	local item failed=0
-	if [ -s "$JOURNAL" ]; then
-		read_session_header || return 1
-		while read -r item; do
-			case $item in
-				*-prerouting-hook) ;; # Try both entry hooks even if one removal fails.
-				*) [ "$failed" = 0 ] || return 1 ;;
-			esac
-			if ! change_network_step del "$item"; then
-				say "could not remove $item" >&2
-				failed=1
-			fi
-		done < "$JOURNAL"
-	fi
-	# Keep the daemon available if a hook could not be removed.
-	[ "$failed" = 0 ] || return 1
+	# Keep the daemon available if its capture rules could not be removed.
+	remove_firewall || { say 'could not remove the gateway rules' >&2; return 1; }
 	terminate || return 1
-	rm -f "$SESSION_HEADER" "$JOURNAL" "$JOURNAL.next"
+	rm -f "$SESSION_HEADER"
 }
 
 copy_config() {
@@ -908,7 +848,7 @@ save_recovery_config() {
 }
 
 session_state_exists() {
-	[ -e "$PROCESS_STATE" ] || [ -s "$JOURNAL" ]
+	[ -e "$PROCESS_STATE" ] || [ -e "$SESSION_HEADER" ]
 }
 
 require_stopped() {
@@ -970,7 +910,7 @@ launch_session() {
 	mkdir -p "$DATA" || die "cannot create $DATA"
 	cmp -s "$yaml" "$ACTIVE" || copy_config "$yaml" "$ACTIVE" || die "cannot write $ACTIVE"
 	{ head -n 1 "$ACTIVE" && printf '%s\n' "$LAN"; } > "$SESSION_HEADER" &&
-		: > "$JOURNAL" && : > "$LOG.next" && mv -f "$LOG.next" "$LOG" || die 'cannot prepare runtime files'
+		: > "$LOG.next" && mv -f "$LOG.next" "$LOG" || die 'cannot prepare runtime files'
 	(
 		# Permanent redirections keep dash from saving the caller's pipes and lock.
 		exec 9>&- >> "$LOG" 2>&1 </dev/null
@@ -1079,14 +1019,10 @@ status_line() {
 
 status() {
 	local version started now ports staged
-	alive || { say 'stopped or process exited'; [ ! -s "$JOURNAL" ] || say 'gateway state remains; run stop'; return 1; }
+	alive || { say 'stopped or process exited'; [ ! -e "$SESSION_HEADER" ] || say 'gateway state remains; run stop'; return 1; }
 	read_session_header || die 'missing active configuration or interface state'
 	ready || die 'meow is running but a listener or TUN interface is missing'
-	change_network_step check nat-prerouting-hook || die 'meow is running but the NAT hook is missing'
-	if [ "$mode" != redir ]; then
-		change_network_step check mangle-prerouting-hook || die 'meow is running but the capture hook is missing'
-		route_present || die 'meow is running but the capture route is missing'
-	fi
+	capture_present || die 'meow is running but a capture hook or route is missing'
 	status_line mode "$mode on $LAN"
 	started=$(stat -c %Y "$PROCESS_STATE" 2>/dev/null) || started=
 	now=$(date +%s)

@@ -27,7 +27,7 @@ tar() {
 boot_enabled() { [ "${TEST_BOOT:-0}" = 1 ]; }
 check_start_conditions() { :; }
 ready() { [ "${TEST_NOT_READY:-0}" = 0 ] && alive; }
-route_present() { return 0; }
+capture_present() { [ -e "$TEST_ROOT/network.nat-hook" ]; }
 ip() {
 	case "$*" in
 		*-4\ addr\ show*) printf '%s\n' '    inet 192.0.2.1/24 scope global br-lan' ;;
@@ -41,26 +41,18 @@ validate_config() {
 		while [ ! -e "$TEST_ROOT/release-command" ]; do sleep 0.1; done
 	fi
 }
-change_network_step() {
-	local state=$TEST_ROOT/network.$2
-	case $1 in
-		add)
-			: > "$state"
-			if [ "$2" = nat-prerouting-hook ] && [ "${TEST_INTERRUPT_START:-0}" = 1 ]; then kill -KILL "$$"; fi ;;
-		absent) [ ! -e "$state" ] ;;
-		check) [ -e "$state" ] ;;
-		del)
-			if [ "$2" = nat-prerouting-hook ] && [ -f "$TEST_ROOT/block-first-cleanup" ]; then
-				rm -f "$TEST_ROOT/block-first-cleanup"
-				return 1
-			fi
-			rm -f "$state" ;;
-	esac
-}
 configure_firewall() {
-	add_network_step nat-chain && add_network_step nat-prerouting-hook || return 1
+	: > "$TEST_ROOT/network.nat-hook"
+	if [ "${TEST_INTERRUPT_START:-0}" = 1 ]; then kill -KILL "$$"; fi
 	if grep -q '# fail the next configuration' "$ACTIVE"; then return 1; fi
-	[ "$mode" = redir ] || add_network_step mangle-prerouting-hook
+	[ "$mode" = redir ] || : > "$TEST_ROOT/network.capture-hook"
+}
+remove_firewall() {
+	if [ -f "$TEST_ROOT/block-first-cleanup" ]; then
+		rm -f "$TEST_ROOT/block-first-cleanup"
+		return 1
+	fi
+	rm -f "$TEST_ROOT"/network.*
 }
 if [ "${TEST_INTERRUPT_RELEASE:-0}" = 1 ]; then
 	mv() {
@@ -232,8 +224,8 @@ exec sleep 120
 
     def test_interrupted_rule_addition_can_be_stopped(self):
         self.cli('start', 'redir', MEOW_BIN=str(self.core), TEST_INTERRUPT_START='1', code=-signal.SIGKILL)
-        self.assertTrue((self.root / 'network.nat-prerouting-hook').exists())
-        self.assertIn('nat-prerouting-hook', (self.runtime / 'network.journal').read_text())
+        self.assertTrue((self.root / 'network.nat-hook').exists())
+        self.assertIn('existing session', self.cli('start', 'redir', MEOW_BIN=str(self.core), code=1).stderr)
         self.cli('stop', MEOW_BIN=str(self.core))
         self.assertEqual(list(self.root.glob('network.*')), [])
 
