@@ -123,18 +123,33 @@ cp "$TEST_RELEASES/$source" "$output"
 
     def test_installed_bundle_renders_each_routing_mode(self):
         self.run_shell(self.latest / 'install.sh', self.latest / 'meowctl.tar.gz')
-        for mode in ('redir', 'tproxy', 'tun'):
-            with self.subTest(mode=mode):
-                rendered = self.core / f'{mode}.yaml'
-                self.run_shell(self.launcher, '--check-update', mode, rendered)
-                text = rendered.read_text()
-                self.assertEqual(text.splitlines()[0].split()[2], mode)
-                self.assertIn('  listen: 0.0.0.0:1153\n', text)
-                if mode == 'tun':
-                    self.assertIn('\n  auto-route: false\n', text)
-                else:
-                    self.assertIn(f'    type: {mode}\n', text)
-                self.assertNotIn('@gateway-', text)
+        config = self.config.read_text()
+        marker = '# @gateway-listener@'
+        custom_listener = '  - name: custom\n    type: redir\n    listen: 127.0.0.1\n    port: 8118\n'
+        layouts = {
+            'standalone marker': marker,
+            'existing listeners': f'listeners:\n  {marker}\n{custom_listener.rstrip()}',
+        }
+        for layout, replacement in layouts.items():
+            self.config.write_text(config.replace(marker, replacement, 1))
+            for mode in ('redir', 'tproxy', 'tun'):
+                with self.subTest(layout=layout, mode=mode):
+                    rendered = self.core / f'{mode}.yaml'
+                    self.run_shell(self.launcher, '--check-update', mode, rendered)
+                    text = rendered.read_text()
+                    self.assertEqual(text.splitlines()[0].split()[2], mode)
+                    self.assertIn('  listen: 0.0.0.0:1153\n', text)
+                    self.assertEqual(text.splitlines().count('listeners:'), 1)
+                    self.assertIn(f'listeners:\n  - name: gateway\n    type: {mode}\n', text)
+                    self.assertIn('  - MATCH,DIRECT\n', text)
+                    self.assertNotIn('\ntun:\n', text)
+                    self.assertNotIn('@gateway-', text)
+                    if mode == 'tun':
+                        self.assertIn('    auto-route: false\n    dns-hijack: []\n', text)
+                        self.assertIn('    device: meow-tun\n    inet4-address: 198.20.0.1/30\n', text)
+                        self.assertIn('    mtu: 1500\n    udp-timeout: 60\n', text)
+                    if layout == 'existing listeners':
+                        self.assertIn(custom_listener, text)
 
     def test_bootstrap_rejects_corrupt_bundle_before_installing(self):
         archive = self.remote / self.version / 'meowctl.tar.gz'

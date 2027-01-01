@@ -1,8 +1,10 @@
 # meowctl-template-v1 tun 0 meow-tun 198.20.0.1/30
-tun:
-  enable: true
-  auto-route: false
-  dns-hijack: []
-  device: @TUN_DEVICE@
-  inet4-address: @TUN_ADDRESS@
-  stack: system
+  - name: gateway
+    type: tun
+    auto-route: false
+    dns-hijack: []
+    device: @TUN_DEVICE@
+    inet4-address: @TUN_ADDRESS@
+    stack: system
+    mtu: 1500
+    udp-timeout: 60

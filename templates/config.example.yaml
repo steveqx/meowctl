@@ -9,7 +9,6 @@ external-controller: ':9999'
 secret: 'meow'
 
 # @gateway-listener@
-# @gateway-tun@
 
 sniffer:
   enable: true

@@ -74,7 +74,9 @@ RELEASE_PROXY= ./meowctl update v0.32.0
 
 ## Config and LAN capture
 
-Edit `/data/meowctl/config.yaml` and keep its three template markers. `# @gateway-dns@` supplies `enable: true` and the DNS listener. All three modes use `DNS_PORT=1153` from `meowctl` for both the listener and the firewall redirect. The `meowctl-template-v1` headers in `templates/` carry the mode’s proxy port and, for TUN, the device and IPv4 address. The rendered `meowctl-v1` header records the effective DNS port and outbound mark as well.
+Edit `/data/meowctl/config.yaml` and keep `# @gateway-listener@` for the mode’s `gateway` listener. A top-level marker creates the `listeners:` list. To add the gateway to an existing list, indent the marker by two spaces under `listeners:`.
+
+Keep `# @gateway-dns@` under `dns:`. It supplies `enable: true` and the DNS listener. All three modes use `DNS_PORT=1153` from `meowctl` for both the listener and the firewall redirect. The `meowctl-template-v1` headers in `templates/` carry the mode’s proxy port and, for TUN, the device and IPv4 address. The rendered `meowctl-v1` header records the effective DNS port and outbound mark as well.
 
 The example uses `gfw.mrs` for both selective fake-IP DNS and the `PROXY` route. The `fake-ip-filter` whitelist imports `rule-set:gfw` so matching IPv4 DNS queries get fake IPs and other domains get ordinary DNS answers. Rule-set imports in `fake-ip-filter` require meow-rs v0.32.0 or later. The sniffer can classify connections that arrive with a real IP when it can read the hostname.
 
