@@ -1073,18 +1073,6 @@ restart_session() {
 	die 'restart failed; see logs and status'
 }
 
-recover_session() {
-	local recovery_lan=$LAN
-	[ "$interrupted" = 0 ] || die 'recovery interrupted'
-	if session_state_exists; then
-		say 'cleaning up the dead session'
-		stop_session || die 'recovery cleanup incomplete; retry stop'
-		LAN=$recovery_lan
-	fi
-	[ "$interrupted" = 0 ] || die 'recovery interrupted'
-	start_session "$RECOVERY_CONFIG"
-}
-
 status_line() {
 	printf '%-10s %s\n' "$1" "$2"
 }
@@ -1153,8 +1141,6 @@ Run the gateway
   stop              Stop meow and remove its routing rules.
   status            Check the process, listeners, and routing rules.
   logs [-f]         Show the last 100 log lines, or follow the log with -f.
-  recover --check   Validate the recovery snapshot.
-  recover           Start from the recovery snapshot while meow is stopped.
 
 Routing modes
   redir             REDIRECT for TCP. UDP beyond DNS is forwarded normally.
@@ -1235,18 +1221,6 @@ case $1 in
 		say "$mode config valid: $RENDERED/$requested.yaml"
 		;;
 	start) lock; start_mode "${2:-}" ;;
-	recover)
-		[ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && [ "$2" = --check ]; } || die 'usage: meowctl recover [--check]'
-		lock
-		if [ "$#" -eq 1 ] && alive; then die 'meow is running; stop it before recovering'; fi
-		[ -s "$RECOVERY_CONFIG" ] || die "no recovery snapshot: $RECOVERY_CONFIG"
-		validate_config "$RECOVERY_CONFIG"
-		if [ "$#" -eq 2 ]; then
-			say "$mode config valid: $RECOVERY_CONFIG"
-		else
-			recover_session
-		fi
-		;;
 	restart)
 		[ "$#" -eq 1 ] || die 'restart keeps the current mode; use stop then start <mode> to switch modes'
 		lock

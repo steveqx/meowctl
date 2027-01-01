@@ -29,7 +29,7 @@ cd /data/meowctl
 - `status` prints the mode, process, core version, ports, marks, routing table and priority, boot setting, and whether `config.yaml` changed since start. It exits non-zero with a specific message when meow, a listener, a firewall hook, or the capture route is missing.
 - `restart` validates edits before stopping meow, keeps the current routing mode, and attempts to restore the previous running config if startup fails. To change modes, run `stop` followed by `start <mode>`.
 - `logs` prints the last 100 lines. Use `logs -f` to follow the current session and run it again after a restart. The log grows in RAM until the next start replaces it. The example config uses warning-level logging to limit routine output.
-- `recover --check` validates `/data/meowctl/recovery.yaml`. If meow is down, `recover` removes any remaining session rules and starts from that snapshot. The snapshot survives reboot and is refreshed after a successful start when its contents change.
+- `/data/meowctl/recovery.yaml` is the snapshot used for startup at reboot. It survives reboot and is refreshed after a successful start when its contents change.
 
 ### Startup at reboot
 

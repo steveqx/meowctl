@@ -15,7 +15,7 @@
 - **Preflight checks** validate YAML, probe IPv4 TCP and UDP TPROXY rules or check `/dev/net/tun`, and save a rendered preview with `check <mode>`.
 - **Startup readiness** checks for listener and routing conflicts, then waits for meow’s listeners before attaching capture hooks.
 - **Safe restart** validates edits before stopping meow, keeps the current routing mode, and attempts rollback if the new start fails.
-- **Recovery snapshot** records the config and mode after a successful start and supports `recover --check` and `recover`.
+- **Recovery snapshot** records the config and mode after a successful start for use at reboot.
 - **Opt-in boot startup** makes one background attempt from `recovery.yaml` and the saved core after the LAN gets an IPv4 address.
 - **Crash cleanup** journals routing changes and removes meow’s capture rules when the core exits, without respawning it.
 - **Diagnostics** report the running mode, core version, uptime, ports, marks, routing numbers, boot setting, and pending config edits with `status`, show or follow core logs, and record boot diagnostics separately.
